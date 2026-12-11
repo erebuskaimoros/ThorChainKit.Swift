@@ -77,7 +77,7 @@ actor SendCoordinator {
             // No recipient means a deposit: the memo is the instruction, not a note.
             let payload: SignPayload
             if quote.recipient == nil {
-                guard let memo = quote.memo else { throw SendError.operationUnavailable }
+                guard !network.isStandardCosmos, let memo = quote.memo else { throw SendError.operationUnavailable }
                 payload = try DirectSignCodec.makeDepositSignPayload(
                     context: h1.depositContext(sequence: effectiveSequence),
                     // Chain-aware: the THOR-only static would stamp a Maya deposit THOR.CACAO

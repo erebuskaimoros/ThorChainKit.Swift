@@ -133,12 +133,13 @@ struct LiveNodeProbe: INodeProber {
             return .cosmosNodeInfo(.success(.init(chainId: chainId)))
         case .cosmosLatestBlock:
             guard let envelope = try? decoder.decode(LatestBlockEnvelope.self, from: data),
-                  let chainId = envelope.block?.header?.chainId,
+                  let header = envelope.block?.header ?? envelope.sdkBlock?.header,
+                  let chainId = header.chainId,
                   !chainId.isEmpty
             else {
                 return request.failure(.invalidResponse(field: .blockHeaderChainId))
             }
-            guard let rawHeight = envelope.block?.header?.height,
+            guard let rawHeight = header.height,
                   let height = Int64(rawHeight)
             else {
                 return request.failure(.invalidResponse(field: .blockHeaderHeight))
@@ -218,6 +219,12 @@ private struct LatestBlockEnvelope: Decodable {
     }
 
     let block: Block?
+    let sdkBlock: Block?
+
+    enum CodingKeys: String, CodingKey {
+        case block
+        case sdkBlock = "sdk_block"
+    }
 }
 
 private struct CometStatusEnvelope: Decodable {

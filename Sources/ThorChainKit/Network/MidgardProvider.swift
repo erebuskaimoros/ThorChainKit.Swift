@@ -9,6 +9,25 @@ enum MidgardProviderError: Error, Equatable, Sendable {
 struct MidgardActionPage: Sendable {
     let actions: [MidgardAction]
     let nextPageToken: String?
+    /// Number of raw items returned by the provider before client-side filtering.
+    /// Defaults to `actions.count`; Cosmos sets the combined raw tx_response count
+    /// so a page of non-MsgSend / IBC transactions does not falsely signal exhaustion.
+    let rawCount: Int
+    /// Optional multi-stream watermark bound (nanoseconds): when non-nil, declares the
+    /// highest timestamp guaranteed to be covered across all underlying streams on this page.
+    let coveredThroughNanoseconds: Int64?
+
+    init(
+        actions: [MidgardAction],
+        nextPageToken: String?,
+        rawCount: Int? = nil,
+        coveredThroughNanoseconds: Int64? = nil
+    ) {
+        self.actions = actions
+        self.nextPageToken = nextPageToken
+        self.rawCount = rawCount ?? actions.count
+        self.coveredThroughNanoseconds = coveredThroughNanoseconds
+    }
 }
 
 protocol IHistoryProvider: Sendable {
@@ -128,6 +147,24 @@ struct MidgardAction: Decodable, Sendable {
         case type, status, date, height, metadata
         case incoming = "in"
         case outgoing = "out"
+    }
+
+    init(
+        type: String?,
+        status: String?,
+        date: Int64?,
+        height: Int64?,
+        incoming: [MidgardActionTransaction]?,
+        outgoing: [MidgardActionTransaction]?,
+        metadata: MidgardJSONValue?
+    ) {
+        self.type = type
+        self.status = status
+        self.date = date
+        self.height = height
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.metadata = metadata
     }
 
     init(from decoder: Decoder) throws {

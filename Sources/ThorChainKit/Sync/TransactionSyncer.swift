@@ -120,9 +120,14 @@ final class TransactionSyncer: @unchecked Sendable {
             // ordering key for actions sharing the same timestamp. Keep paging
             // through the complete watermark timestamp segment; otherwise an
             // equal-timestamp action on the next page can be skipped forever.
-            reachedWatermark = transactions.contains { !$0.isPending && $0.timestampNanoseconds < cursor.lastTimestampNanoseconds }
+            // Multi-stream providers (Cosmos) declare an explicit covered bound.
+            if let coveredThrough = page.coveredThroughNanoseconds {
+                reachedWatermark = coveredThrough < cursor.lastTimestampNanoseconds
+            } else {
+                reachedWatermark = transactions.contains { !$0.isPending && $0.timestampNanoseconds < cursor.lastTimestampNanoseconds }
+            }
             nextPageToken = page.nextPageToken
-            exhausted = page.nextPageToken == nil || page.actions.isEmpty
+            exhausted = page.nextPageToken == nil || page.rawCount == 0
             if reachedWatermark || exhausted { break }
         }
 
@@ -156,7 +161,7 @@ final class TransactionSyncer: @unchecked Sendable {
             try Task.checkCancellation()
             try updated.append(contentsOf: page.actions.compactMap(transaction))
             token = page.nextPageToken
-            if token == nil || page.actions.isEmpty {
+            if token == nil || page.rawCount == 0 {
                 token = nil
                 break
             }

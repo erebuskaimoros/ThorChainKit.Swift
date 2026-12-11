@@ -95,6 +95,17 @@ struct ForbiddenModuleAddressSet: Sendable, Equatable {
         ("affiliate_collector", "maya1dl7un46w7l7f3ewrnrm6nq58nerjtp0dr2n7aa"),
         ("maya_auto_buyer", "maya19764xganmndarzhn7mrls7tc0r59c7gj5twkz7"),
     ]
+    // Cosmos Hub (cosmoshub-4) live-verified /cosmos.auth.v1beta1.ModuleAccount addresses
+    static let cosmosSourceTags = ["cosmoshub-4@gaia-v22"]
+    static let cosmosPinnedModuleVectors: [(String, String)] = [
+        ("fee_collector", "cosmos17xpfvakm2amg962yls6f84z3kell8c5lserqta"),
+        ("bonded_tokens_pool", "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh"),
+        ("not_bonded_tokens_pool", "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"),
+        ("distribution", "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"),
+        ("gov", "cosmos10d07y265gmmuvt4z0w9aw880jnsr700j6zn9kn"),
+        ("mint", "cosmos1m3h30wlvsf8llruxtpukdvsy0km2kum8g38c8q"),
+        ("transfer", "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"),
+    ]
     let revision: String
     private let addresses: Set<String>
 
@@ -107,6 +118,9 @@ struct ForbiddenModuleAddressSet: Sendable, Equatable {
         case .maya:
             vectors = Self.mayaPinnedModuleVectors
             revision = "mayachain-1.132-module-addresses-v1"
+        case .cosmos:
+            vectors = Self.cosmosPinnedModuleVectors
+            revision = "cosmoshub-4-module-addresses-v1"
         }
         var values = Set<String>()
         for (name, pinned) in vectors {

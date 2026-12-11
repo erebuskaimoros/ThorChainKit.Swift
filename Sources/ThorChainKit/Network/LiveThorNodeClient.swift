@@ -2,6 +2,13 @@ import Foundation
 
 struct LiveThorNodeClient: INodeApiProvider {
     private static let heightHeader = "Grpc-Metadata-X-Cosmos-Block-Height"
+    private static let cosmosVestingAccountTypes: Set<String> = [
+        "/cosmos.vesting.v1beta1.BaseVestingAccount",
+        "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
+        "/cosmos.vesting.v1beta1.DelayedVestingAccount",
+        "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
+        "/cosmos.vesting.v1beta1.PermanentLockedAccount",
+    ]
 
     private let transport: any IHttpTransport
     private let requestTimeout: TimeInterval
@@ -53,13 +60,37 @@ struct LiveThorNodeClient: INodeApiProvider {
         guard let account = envelope.account else {
             throw ThorNodeReadError.malformedResponse(operation: .account)
         }
-        guard account.type == "/cosmos.auth.v1beta1.BaseAccount" else {
+        let accountNumberString: String
+        let sequenceString: String
+        if account.type == "/cosmos.auth.v1beta1.BaseAccount" {
+            guard let number = account.accountNumber, let seq = account.sequence else {
+                throw ThorNodeReadError.malformedResponse(operation: .account)
+            }
+            if address.network.isStandardCosmos,
+               let returnedAddress = account.address,
+               returnedAddress != address.raw
+            {
+                throw ThorNodeReadError.invalidAccount
+            }
+            accountNumberString = number
+            sequenceString = seq
+        } else if address.network.isStandardCosmos,
+                  let type = account.type,
+                  Self.cosmosVestingAccountTypes.contains(type),
+                  let nested = account.baseVestingAccount?.baseAccount ?? account.baseAccount
+        {
+            if let returnedAddress = nested.address, returnedAddress != address.raw {
+                throw ThorNodeReadError.invalidAccount
+            }
+            accountNumberString = nested.accountNumber
+            sequenceString = nested.sequence
+        } else {
             throw ThorNodeReadError.unsupportedAccountType
         }
-        guard Self.isCanonicalUInt64Decimal(account.accountNumber),
-              Self.isCanonicalUInt64Decimal(account.sequence),
-              let accountNumber = UInt64(account.accountNumber),
-              let sequence = UInt64(account.sequence)
+        guard Self.isCanonicalUInt64Decimal(accountNumberString),
+              Self.isCanonicalUInt64Decimal(sequenceString),
+              let accountNumber = UInt64(accountNumberString),
+              let sequence = UInt64(sequenceString)
         else {
             throw ThorNodeReadError.invalidAccount
         }
@@ -222,15 +253,41 @@ extension LiveThorNodeClient: ISendTransport {
 }
 
 private struct AccountEnvelope: Decodable {
-    struct Account: Decodable {
-        let type: String?
+    struct BaseAccountFields: Decodable {
+        let address: String?
         let accountNumber: String
         let sequence: String
 
         enum CodingKeys: String, CodingKey {
-            case type = "@type"
+            case address
             case accountNumber = "account_number"
             case sequence
+        }
+    }
+
+    struct BaseVestingAccount: Decodable {
+        let baseAccount: BaseAccountFields?
+
+        enum CodingKeys: String, CodingKey {
+            case baseAccount = "base_account"
+        }
+    }
+
+    struct Account: Decodable {
+        let type: String?
+        let address: String?
+        let accountNumber: String?
+        let sequence: String?
+        let baseAccount: BaseAccountFields?
+        let baseVestingAccount: BaseVestingAccount?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "@type"
+            case address
+            case accountNumber = "account_number"
+            case sequence
+            case baseAccount = "base_account"
+            case baseVestingAccount = "base_vesting_account"
         }
     }
 

@@ -11,6 +11,7 @@ public struct Asset: Hashable, Sendable, CustomStringConvertible {
 
     public static let rune = Asset(chain: "THOR", symbol: "RUNE", ticker: "RUNE")
     public static let cacao = Asset(chain: "MAYA", symbol: "CACAO", ticker: "CACAO")
+    public static let atom = Asset(chain: "GAIA", symbol: "ATOM", ticker: "ATOM")
 
     init(chain: String, symbol: String, ticker: String, synth: Bool = false, trade: Bool = false, secured: Bool = false) {
         self.chain = chain

@@ -29,8 +29,8 @@ public final class Signer: ISigner, @unchecked Sendable {
 }
 
 public extension Signer {
-    static func instance(seed: Data) throws -> Signer {
-        try Signer(privateKey: privateKey(seed: seed))
+    static func instance(seed: Data, network: Network = .mainnet) throws -> Signer {
+        try Signer(privateKey: privateKey(seed: seed, network: network))
     }
 
     static func instance(privateKey: Data) throws -> Signer {
@@ -38,7 +38,7 @@ public extension Signer {
     }
 
     static func address(seed: Data, network: Network = .mainnet) throws -> Address {
-        try address(privateKey: privateKey(seed: seed), network: network)
+        try address(privateKey: privateKey(seed: seed, network: network), network: network)
     }
 
     static func address(privateKey: Data, network: Network = .mainnet) throws -> Address {
@@ -48,16 +48,16 @@ public extension Signer {
         )
     }
 
-    static func privateKey(seed: Data) throws -> Data {
+    static func privateKey(seed: Data, network: Network = .mainnet) throws -> Data {
         let wallet = HDWallet(
             seed: seed,
-            coinType: Network.mainnet.coinType,
+            coinType: network.coinType,
             xPrivKey: HDExtendedKeyVersion.xprv.rawValue,
             purpose: .bip44,
             curve: .secp256k1
         )
 
-        return try wallet.privateKey(path: DerivationPath.defaultAccount.rawValue).raw
+        return try wallet.privateKey(path: DerivationPath.defaultAccount(for: network).rawValue).raw
     }
 
     static func sign(digest: Data, privateKey: Data) throws -> Data {

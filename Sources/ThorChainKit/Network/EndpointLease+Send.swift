@@ -3,7 +3,7 @@ import Foundation
 enum SendEndpointRole: String, Sendable { case rest, rpc }
 
 enum SendRequestEncoding: String, Sendable { case jsonREST, protobufABCI }
-enum SendResponseDecoder: String, Sendable { case accountQueryAny, network, mimir, constants }
+enum SendResponseDecoder: String, Sendable { case accountQueryAny, network, mimir, constants, feemarketGasPrices }
 
 struct SendManifestRecord: Equatable, Sendable {
     let familyID: String
@@ -68,6 +68,7 @@ enum SendRoutes {
         switch chain {
         case .thor: return "s2-03-manifest-v3"
         case .maya: return "maya-manifest-v1"
+        case .cosmos: return "cosmos-manifest-v1"
         }
     }
 
@@ -75,6 +76,7 @@ enum SendRoutes {
         switch chain {
         case .thor: return "s2-02-v2"
         case .maya: return "maya-s1-v1"
+        case .cosmos: return "cosmos-s1-v1"
         }
     }
 
@@ -82,6 +84,7 @@ enum SendRoutes {
         switch chain {
         case .thor: return "3.19.0..3.19.3"
         case .maya: return "mayanode-1.132"
+        case .cosmos: return "gaia-v22"
         }
     }
 
@@ -107,6 +110,14 @@ enum SendRoutes {
                 SendRouteTemplate(route: "account", path: "/cosmos.auth.v1beta1.Query/Account", requestEncoding: .protobufABCI, decoder: .accountQueryAny, proofMode: .cometABCI, role: .rpc, historicalHeightParameter: nil),
                 SendRouteTemplate(route: "network-fee", path: "/\(protocolPath)/constants", requestEncoding: .jsonREST, decoder: .constants, proofMode: .restHeader, role: .rest, historicalHeightParameter: nil),
                 SendRouteTemplate(route: "mimir", path: "/\(protocolPath)/mimir", requestEncoding: .jsonREST, decoder: .mimir, proofMode: .restHeader, role: .rest, historicalHeightParameter: nil),
+                SendRouteTemplate(route: "recipient-account", path: "/cosmos.auth.v1beta1.Query/Account", requestEncoding: .protobufABCI, decoder: .accountQueryAny, proofMode: .cometABCI, role: .rpc, historicalHeightParameter: nil),
+            ]
+        case .cosmos:
+            // Cosmos Hub (cosmoshub-4) uses standard Cosmos auth ABCI queries and
+            // x/feemarket REST gas pricing. It has no mimir halt route.
+            return [
+                SendRouteTemplate(route: "account", path: "/cosmos.auth.v1beta1.Query/Account", requestEncoding: .protobufABCI, decoder: .accountQueryAny, proofMode: .cometABCI, role: .rpc, historicalHeightParameter: nil),
+                SendRouteTemplate(route: "network-fee", path: "/feemarket/v1/gas_prices", requestEncoding: .jsonREST, decoder: .feemarketGasPrices, proofMode: .restHeader, role: .rest, historicalHeightParameter: nil),
                 SendRouteTemplate(route: "recipient-account", path: "/cosmos.auth.v1beta1.Query/Account", requestEncoding: .protobufABCI, decoder: .accountQueryAny, proofMode: .cometABCI, role: .rpc, historicalHeightParameter: nil),
             ]
         }

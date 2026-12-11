@@ -29,10 +29,13 @@ struct SignedTransaction: Sendable, CustomDebugStringConvertible, CustomReflecta
 
 enum DirectSignCodec {
     private static let msgSendTypeURL = "/types.MsgSend"
+    static let cosmosBankMsgSendTypeURL = "/cosmos.bank.v1beta1.MsgSend"
     private static let msgDepositTypeURL = "/types.MsgDeposit"
     private static let publicKeyTypeURL = "/cosmos.crypto.secp256k1.PubKey"
     // As in the Android kit.
     private static let gasLimit: UInt64 = 6_000_000
+    // Standard Cosmos SDK bank MsgSend gas limit (Cosmos Hub), matching Android TxBuilder.COSMOS_GAS_LIMIT.
+    static let cosmosGasLimit: UInt64 = 200_000
     // A deposit executes chain logic rather than moving coins, so it needs far more gas.
     // Mirrors the Android kit, which pairs 6_000_000 for a send with 600_000_000 here.
     private static let depositGasLimit: UInt64 = 600_000_000
@@ -55,6 +58,32 @@ enum DirectSignCodec {
               publicKey.first == 2 || publicKey.first == 3
         else { throw SendError.operationUnavailable }
 
+        let isCosmos = snapshot.sender.lowercased().hasPrefix("cosmos1")
+            || snapshot.recipient.lowercased().hasPrefix("cosmos1")
+            || snapshot.chainID == Network.cosmosMainnet.expectedChainId
+        if isCosmos {
+            guard snapshot.chainID == Network.cosmosMainnet.expectedChainId,
+                  snapshot.nativeFee > 0
+            else { throw SendError.operationUnavailable }
+
+            let sender = try cosmosBech32Address(snapshot.sender)
+            let recipient = try cosmosBech32Address(snapshot.recipient)
+            let message = try cosmosBankMsgSend(sender: sender, recipient: recipient, amount: quote.amount, denom: snapshot.denom)
+            let feeCoin = Cosmos_Base_V1beta1_Coin.with {
+                $0.denom = Denom.uatom.rawValue
+                $0.amount = String(snapshot.nativeFee)
+            }
+            return try assemble(
+                message: message,
+                typeURL: cosmosBankMsgSendTypeURL,
+                memo: quote.memo ?? "",
+                gasLimit: cosmosGasLimit,
+                feeAmount: [feeCoin],
+                context: snapshot.depositContext(sequence: sequence),
+                publicKey: publicKey
+            )
+        }
+
         let sender = try addressPayload(snapshot.sender)
         let recipient = try addressPayload(snapshot.recipient)
         let message = try msgSend(sender: sender, recipient: recipient, amount: quote.amount, denom: snapshot.denom)
@@ -64,7 +93,9 @@ enum DirectSignCodec {
     /// A deposit has no recipient: it addresses the chain itself, and its instruction
     /// lives in the message memo rather than the transaction body.
     static func makeDepositSignPayload(context: DepositContext, asset: Asset, amount: BigUInt, memo: String, publicKey: Data) throws -> SignPayload {
-        guard amount > 0, !memo.isEmpty,
+        guard context.chainID != Network.cosmosMainnet.expectedChainId,
+              !context.sender.lowercased().hasPrefix("cosmos1"),
+              amount > 0, !memo.isEmpty,
               publicKey.count == 33, publicKey.first == 2 || publicKey.first == 3
         else { throw SendError.operationUnavailable }
 
@@ -74,7 +105,15 @@ enum DirectSignCodec {
         return try assemble(message: message, typeURL: msgDepositTypeURL, memo: "", gasLimit: depositGasLimit, context: context, publicKey: publicKey)
     }
 
-    private static func assemble(message: Data, typeURL: String, memo: String, gasLimit: UInt64, context: DepositContext, publicKey: Data) throws -> SignPayload {
+    private static func assemble(
+        message: Data,
+        typeURL: String,
+        memo: String,
+        gasLimit: UInt64,
+        feeAmount: [Cosmos_Base_V1beta1_Coin] = [],
+        context: DepositContext,
+        publicKey: Data
+    ) throws -> SignPayload {
         let anyMessage = SwiftProtobuf.Google_Protobuf_Any.with {
             $0.typeURL = typeURL
             $0.value = message
@@ -99,7 +138,12 @@ enum DirectSignCodec {
             $0.modeInfo = modeInfo
             $0.sequence = context.sequence
         }
-        let fee = Cosmos_Tx_V1beta1_Fee.with { $0.gasLimit = gasLimit }
+        let fee = Cosmos_Tx_V1beta1_Fee.with {
+            $0.gasLimit = gasLimit
+            if !feeAmount.isEmpty {
+                $0.amount = feeAmount
+            }
+        }
         let authInfo = Cosmos_Tx_V1beta1_AuthInfo.with {
             $0.signerInfos = [signerInfo]
             $0.fee = fee
@@ -148,6 +192,17 @@ enum DirectSignCodec {
         return try message.serializedData()
     }
 
+    private static func cosmosBankMsgSend(sender: String, recipient: String, amount: BigUInt, denom: Denom) throws -> Data {
+        var message = Cosmos_Bank_V1beta1_MsgSend()
+        message.fromAddress = sender
+        message.toAddress = recipient
+        var coin = Cosmos_Base_V1beta1_Coin()
+        coin.denom = denom.rawValue
+        coin.amount = String(amount)
+        message.amount = [coin]
+        return try message.serializedData()
+    }
+
     private static func msgDeposit(asset: Asset, amount: BigUInt, memo: String, signer: Data) throws -> Data {
         var coin = Common_Coin()
         coin.asset = Common_Asset.with {
@@ -180,5 +235,27 @@ enum DirectSignCodec {
             throw SendError.invalidRecipient
         }
         return Data(payload)
+    }
+
+    private static func cosmosBech32Address(_ raw: String) throws -> String {
+        let decoded: (hrp: String, words: [UInt8])
+        do {
+            decoded = try Bech32Codec.decode(raw)
+        } catch {
+            throw SendError.invalidRecipient
+        }
+        guard raw == raw.lowercased(), decoded.hrp == Network.cosmosMainnet.accountHrp else {
+            throw SendError.invalidRecipient
+        }
+        let payload: [UInt8]
+        do {
+            payload = try BitConversion.convert(decoded.words, fromBits: 5, toBits: 8, pad: false)
+        } catch {
+            throw SendError.invalidRecipient
+        }
+        guard payload.count == 20, Bech32Codec.encode(hrp: decoded.hrp, words: decoded.words) == raw else {
+            throw SendError.invalidRecipient
+        }
+        return raw
     }
 }

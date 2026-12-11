@@ -14,6 +14,7 @@ public struct Denom: Hashable, Sendable {
 
     public static let rune = try! Denom(rawValue: "rune")
     public static let cacao = try! Denom(rawValue: "cacao")
+    public static let uatom = try! Denom(rawValue: "uatom")
 
     private static func isLetter(_ byte: UInt8) -> Bool {
         (65 ... 90).contains(byte) || (97 ... 122).contains(byte)
@@ -110,6 +111,15 @@ public extension Network.Chain {
 
             // "chain-symbol" (secured) or "chain/symbol" (synth)
             return try Asset(notation: lowered)
+        case .cosmos:
+            // Cosmos Hub (cosmoshub-4): only native uatom <-> GAIA.ATOM is mapped;
+            // IBC and unknown denoms throw AssetError.invalidNotation cleanly.
+            switch denom.lowercased() {
+            case "uatom", "gaia.atom":
+                return .atom
+            default:
+                throw AssetError.invalidNotation
+            }
         }
     }
 
@@ -124,6 +134,12 @@ public extension Network.Chain {
 
             if asset.chain == "MAYA", !asset.synth, !asset.trade, !asset.secured {
                 return asset.symbol.lowercased()
+            }
+
+            return asset.description.lowercased()
+        case .cosmos:
+            if asset == .atom {
+                return Denom.uatom.rawValue
             }
 
             return asset.description.lowercased()

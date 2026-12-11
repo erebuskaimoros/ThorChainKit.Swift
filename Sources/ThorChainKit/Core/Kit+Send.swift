@@ -26,7 +26,7 @@ public extension Kit {
         return try await transactionSender.quote(to: recipient, amount: amount, memo: memo == "" ? nil : memo)
     }
 
-    /// The chain-wide network fee, in native base units (RUNE/CACAO).
+    /// The chain-wide network fee, in native base units (RUNE/CACAO/ATOM).
     func estimateFee() async throws -> BigUInt {
         guard let preflight else { throw SendError.operationUnavailable }
         return try await preflight.estimateFee()
@@ -36,7 +36,7 @@ public extension Kit {
     /// The sign payload derives the on-chain asset from `denom` via the chain's own
     /// resolver; the `asset` parameter is retained for source compatibility only.
     func depositQuote(asset _: Asset, denom: Denom, amount: SendAmount, memo: String) async throws -> SendQuote {
-        guard let preflight, !memo.isEmpty else { throw SendError.operationUnavailable }
+        guard !network.isStandardCosmos, let preflight, !memo.isEmpty else { throw SendError.operationUnavailable }
         return try await preflight.prepareQuote(
             request: SendQuoteRequest(
                 sender: address,

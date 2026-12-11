@@ -13,11 +13,13 @@ public struct Network: Hashable, Sendable {
     public enum Chain: String, Hashable, Sendable {
         case thor
         case maya
+        case cosmos
 
         public var nativeDenom: Denom {
             switch self {
             case .thor: return .rune
             case .maya: return .cacao
+            case .cosmos: return .uatom
             }
         }
 
@@ -25,6 +27,7 @@ public struct Network: Hashable, Sendable {
             switch self {
             case .thor: return .rune
             case .maya: return .cacao
+            case .cosmos: return .atom
             }
         }
 
@@ -32,15 +35,17 @@ public struct Network: Hashable, Sendable {
             switch self {
             case .thor: return 8
             case .maya: return 10
+            case .cosmos: return 6
             }
         }
 
         // API path segment identifying the protocol module on the node, e.g. "thorchain"
-        // in /thorchain/mimir (Maya uses "mayachain")
+        // in /thorchain/mimir (Maya uses "mayachain", Cosmos Hub uses "cosmos")
         public var protocolPath: String {
             switch self {
             case .thor: return "thorchain"
             case .maya: return "mayachain"
+            case .cosmos: return "cosmos"
             }
         }
 
@@ -49,8 +54,13 @@ public struct Network: Hashable, Sendable {
             switch self {
             case .thor: return "THOR"
             case .maya: return "MAYA"
+            case .cosmos: return "GAIA"
             }
         }
+
+        // true for standard Cosmos SDK chains (e.g. Cosmos Hub) that use /cosmos.bank.v1beta1.MsgSend,
+        // x/feemarket gas pricing, and Cosmos LCD tx search instead of thornode/midgard endpoints
+        public var isStandardCosmos: Bool { self == .cosmos }
     }
 
     public let environment: Environment
@@ -62,6 +72,7 @@ public struct Network: Hashable, Sendable {
     public var nativeDenom: Denom { chain.nativeDenom }
     public var decimals: Int { chain.decimals }
     public var protocolPath: String { chain.protocolPath }
+    public var isStandardCosmos: Bool { chain.isStandardCosmos }
 
     public static let mainnet = try! Network(
         environment: .mainnet,
@@ -76,6 +87,16 @@ public struct Network: Hashable, Sendable {
         expectedChainId: "mayachain-mainnet-v1",
         accountHrp: "maya",
         chain: .maya
+    )
+
+    // Cosmos Hub (cosmoshub-4). Standard Cosmos SDK chain using SLIP-44 coin type 118,
+    // "cosmos" bech32 HRP, /cosmos.bank.v1beta1.MsgSend, and uatom (6 decimals).
+    public static let cosmosMainnet = try! Network(
+        environment: .mainnet,
+        expectedChainId: "cosmoshub-4",
+        accountHrp: "cosmos",
+        coinType: 118,
+        chain: .cosmos
     )
 
     public static func stagenet(expectedChainId: String) throws -> Network {
@@ -102,6 +123,7 @@ public struct Network: Hashable, Sendable {
         environment: Environment,
         expectedChainId: String,
         accountHrp: String,
+        coinType: UInt32 = 931,
         chain: Chain = .thor
     ) throws {
         guard Self.isValid(chainId: expectedChainId) else {
@@ -110,8 +132,8 @@ public struct Network: Hashable, Sendable {
         self.environment = environment
         self.expectedChainId = expectedChainId
         self.accountHrp = accountHrp
+        self.coinType = coinType
         self.chain = chain
-        coinType = 931
     }
 
     private static func isValid(chainId: String) -> Bool {

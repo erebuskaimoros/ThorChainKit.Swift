@@ -90,6 +90,9 @@ final class SendPreflightCoordinator: @unchecked Sendable {
 
     func prepareQuote(request: SendQuoteRequest) async throws -> PreparedQuote {
         try Task.checkCancellation()
+        if request.recipient == nil, request.sender.network.isStandardCosmos {
+            throw SendError.operationUnavailable
+        }
         try policy.validate(memo: request.memo)
         if let recipient = request.recipient, recipient.network != request.sender.network { throw SendError.invalidRecipient }
         var activeAttempt: SendPreflightAttempt?
@@ -170,6 +173,17 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
             let mimirRoute = try SendRoutes.route("mimir", family: lease.family, chain: network.chain)
             let mimirValues = try SendRouteDecoders.mimir(await node.read(route: mimirRoute, using: lease, height: height, requestData: Data()).value)
             return Self.nativeFee(constantsFee: constantsFee, mimirValues: mimirValues)
+        case .cosmos:
+            do {
+                let response = try await node.read(route: route, using: lease, height: height, requestData: Data())
+                return try SendRouteDecoders.feemarketGasPriceFee(response.value)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as EndpointOperationError where error == .cancelled || error == .lifecycleInvalidated {
+                throw error
+            } catch {
+                return SendRouteDecoders.cosmosDefaultFeeUatom
+            }
         }
     }
 
@@ -187,7 +201,11 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
 
     func snapshotResult(request: SendQuoteRequest, lease: EndpointLease, height: Int64, policy: SendPolicy, attempt: SendPreflightAttempt) async throws -> SendSnapshotResult {
         guard height == lease.commonReadHeight else { throw SendError.heightUnproven }
+        guard lease.verifiedChainId == network.expectedChainId else { throw SendError.policyUnavailable }
         let chain = network.chain
+        if chain.isStandardCosmos, request.recipient == nil {
+            throw SendError.operationUnavailable
+        }
         let family = lease.family
         let route: @Sendable (String) throws -> SendManifestRoute = { name in
             try SendRoutes.route(name, family: family, chain: chain)
@@ -207,11 +225,36 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         }
         let accountRequest = try CosmosQueryCodec.accountRequest(address: request.sender.raw)
         let recipientRequest = try request.recipient.map { try CosmosQueryCodec.accountRequest(address: $0.raw) }
-        // The Maya fee route is REST constants and takes no request body.
+        // Only THOR's fee route takes an ABCI protobuf payload; Maya and Cosmos use REST.
         let feeRequest = network.chain == .thor ? try CosmosQueryCodec.networkRequest(height: height) : Data()
         let account = try await read("account", address: request.sender.raw, requestData: accountRequest)
-        let fee = try await read("network-fee", requestData: feeRequest)
-        let mimirValues = try SendRouteDecoders.mimir(await read("mimir").value)
+        let fee: SendRouteResponse?
+        if network.chain == .cosmos {
+            do {
+                fee = try await read("network-fee", requestData: feeRequest)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as EndpointOperationError where error == .cancelled || error == .lifecycleInvalidated {
+                throw error
+            } catch let error as SendError where error == .kitNotStarted {
+                throw error
+            } catch {
+                // Node may not expose x/feemarket (404/400/501) or return an invalid payload;
+                // fall back to cosmosDefaultFeeUatom (5_000 uatom) after re-checking lifecycle.
+                if let runtime {
+                    try await runtime.guardPreflight(routeAttempt, familyID: lease.family.id, routeID: "network-fee")
+                }
+                fee = nil
+            }
+        } else {
+            fee = try await read("network-fee", requestData: feeRequest)
+        }
+        let mimirValues: [String: Int64]
+        if network.chain == .cosmos {
+            mimirValues = [:]
+        } else {
+            mimirValues = try SendRouteDecoders.mimir(await read("mimir").value)
+        }
         // A deposit has no recipient, so this read and its classification are skipped.
         var recipient: SendRouteResponse?
         if let requested = request.recipient {
@@ -227,20 +270,39 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         let nativeFee: BigUInt
         switch network.chain {
         case .thor:
+            guard let fee else { throw SendError.providerUnavailable }
             nativeFee = try SendRouteDecoders.networkFee(fee.value)
         case .maya:
+            guard let fee else { throw SendError.providerUnavailable }
             nativeFee = try Self.nativeFee(constantsFee: SendRouteDecoders.constantsNativeFee(fee.value), mimirValues: mimirValues)
+        case .cosmos:
+            if let fee, let parsed = try? SendRouteDecoders.feemarketGasPriceFee(fee.value) {
+                nativeFee = parsed
+            } else {
+                nativeFee = SendRouteDecoders.cosmosDefaultFeeUatom
+            }
         }
         // The native halt pair is keyed by the chain tag: HaltTHORChain halts THOR's own
         // sends, HaltMAYAChain halts Maya's — on Maya, HaltTHORChain refers to THORChain
-        // as an observed external L1 and must not gate native sends.
-        let chainTag = network.chain.assetChainTag
-        let mimirSnapshot = try MimirSnapshot(
-            haltChainGlobal: Self.mimirValue(mimirValues, key: "HaltChainGlobal"),
-            nodePauseChainGlobal: Self.mimirValue(mimirValues, key: "NodePauseChainGlobal"),
-            haltNativeChain: Self.mimirValue(mimirValues, key: "Halt\(chainTag)Chain"),
-            solvencyHaltNativeChain: Self.mimirValue(mimirValues, key: "SolvencyHalt\(chainTag)Chain")
-        )
+        // as an observed external L1 and must not gate native sends. Cosmos Hub has no
+        // mimir module, so all four flags remain -1 (unhalted).
+        let mimirSnapshot: MimirSnapshot
+        if network.chain == .cosmos {
+            mimirSnapshot = MimirSnapshot(
+                haltChainGlobal: -1,
+                nodePauseChainGlobal: -1,
+                haltNativeChain: -1,
+                solvencyHaltNativeChain: -1
+            )
+        } else {
+            let chainTag = network.chain.assetChainTag
+            mimirSnapshot = MimirSnapshot(
+                haltChainGlobal: Self.mimirValue(mimirValues, key: "HaltChainGlobal"),
+                nodePauseChainGlobal: Self.mimirValue(mimirValues, key: "NodePauseChainGlobal"),
+                haltNativeChain: Self.mimirValue(mimirValues, key: "Halt\(chainTag)Chain"),
+                solvencyHaltNativeChain: Self.mimirValue(mimirValues, key: "SolvencyHalt\(chainTag)Chain")
+            )
+        }
         let memoMaximum = policy.memoMaximumBytes
         let forbidden = try ForbiddenModuleAddressSet(network: network)
         let classification: RecipientAccountClassification
@@ -293,6 +355,152 @@ enum SendRouteDecoders {
               let fee = canonicalInt64(int64Values["NativeTransactionFee"]), fee >= 0
         else { throw SendError.providerUnavailable }
         return BigUInt(fee)
+    }
+
+    // Cosmos Hub fee bounds and gas parameters (uatom, 6 decimals), matching Android ThornodeApiProvider.
+    static let cosmosGasLimit: UInt64 = DirectSignCodec.cosmosGasLimit
+    static let cosmosMinFeeUatom: BigUInt = 1_500
+    static let cosmosDefaultFeeUatom: BigUInt = 5_000
+    static let cosmosMaxFeeUatom: BigUInt = 500_000
+
+    static func feemarketGasPriceFee(_ data: Data) throws -> BigUInt {
+        guard JSONDuplicateKeyGuard.hasNoDuplicates(data) else { throw SendError.providerUnavailable }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let prices = object["prices"] as? [[String: Any]],
+              let entry = prices.first(where: { ($0["denom"] as? String) == Denom.uatom.rawValue }),
+              let amount = entry["amount"] as? String,
+              let fee = computeCosmosFee(amount)
+        else {
+            throw SendError.providerUnavailable
+        }
+        return fee
+    }
+
+    // Exact parity with Android ThornodeApiProvider.computeCosmosFee:
+    //   fee = ceil(gasPrice * 1.5 * 200_000), clamped to [1_500, 500_000] uatom.
+    // Parses decimal / scientific notation using exact integer arithmetic (no floating-point
+    // precision loss) and clamps against bounds BEFORE scaling so extreme exponents cannot
+    // cause excessive allocation or DoS.
+    static func computeCosmosFee(_ gasPriceString: String?) -> BigUInt? {
+        guard let trimmed = gasPriceString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.utf8.count <= 128
+        else { return nil }
+
+        let bytes = Array(trimmed.utf8)
+        guard bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else { return nil }
+
+        var cursor = 0
+        if bytes[cursor] == 0x2D { // '-' -> non-positive
+            return nil
+        }
+        if bytes[cursor] == 0x2B { // '+'
+            cursor += 1
+            guard cursor < bytes.count else { return nil }
+        }
+
+        var expSplit: Int?
+        for index in cursor ..< bytes.count {
+            if bytes[index] == 0x65 || bytes[index] == 0x45 { // 'e' or 'E'
+                guard expSplit == nil else { return nil }
+                expSplit = index
+            }
+        }
+        let mantissaEnd = expSplit ?? bytes.count
+        guard mantissaEnd > cursor else { return nil }
+
+        var intDigits = [UInt8]()
+        var fracDigits = [UInt8]()
+        var sawDot = false
+        for index in cursor ..< mantissaEnd {
+            let byte = bytes[index]
+            if byte == 0x2E { // '.'
+                guard !sawDot else { return nil }
+                sawDot = true
+            } else if byte >= 0x30 && byte <= 0x39 {
+                if sawDot {
+                    fracDigits.append(byte)
+                } else {
+                    intDigits.append(byte)
+                }
+            } else {
+                return nil
+            }
+        }
+        guard !intDigits.isEmpty || !fracDigits.isEmpty else { return nil }
+
+        var parsedExp: Int64 = 0
+        var expClampedHigh = false
+        var expClampedLow = false
+        if let eIndex = expSplit {
+            var eCursor = eIndex + 1
+            guard eCursor < bytes.count else { return nil }
+            var expNegative = false
+            if bytes[eCursor] == 0x2D {
+                expNegative = true
+                eCursor += 1
+            } else if bytes[eCursor] == 0x2B {
+                eCursor += 1
+            }
+            guard eCursor < bytes.count else { return nil }
+            let expLimit: Int64 = 1_000_000
+            for index in eCursor ..< bytes.count {
+                let byte = bytes[index]
+                guard byte >= 0x30 && byte <= 0x39 else { return nil }
+                if !expClampedHigh && !expClampedLow {
+                    let digit = Int64(byte - 0x30)
+                    let next = parsedExp * 10 + digit
+                    if next > expLimit {
+                        if expNegative {
+                            expClampedLow = true
+                        } else {
+                            expClampedHigh = true
+                        }
+                    } else {
+                        parsedExp = next
+                    }
+                }
+            }
+            if expNegative && !expClampedLow {
+                parsedExp = -parsedExp
+            }
+        }
+
+        let combined = intDigits + fracDigits
+        guard let firstNonZero = combined.firstIndex(where: { $0 != 0x30 }) else {
+            return nil
+        }
+
+        if expClampedHigh { return cosmosMaxFeeUatom }
+        if expClampedLow { return cosmosMinFeeUatom }
+
+        let sigString = String(decoding: combined[firstNonZero...], as: UTF8.self)
+        guard let sigValue = BigUInt(sigString) else { return nil }
+
+        // price = sigValue * 10^(parsedExp - fracDigits.count)
+        // estimated = price * 1.5 * 200_000 = (sigValue * 3) * 10^(parsedExp - fracDigits.count + 5)
+        let scaled = sigValue * 3
+        let scaleExp = parsedExp - Int64(fracDigits.count) + 5
+        let digitCount = Int64(String(scaled).count)
+
+        if digitCount - 1 + scaleExp >= 6 { // >= 1_000_000 > 500_000
+            return cosmosMaxFeeUatom
+        }
+        if digitCount + scaleExp <= 3 { // < 1_000 < 1_500
+            return cosmosMinFeeUatom
+        }
+
+        let estimatedCeiling: BigUInt
+        if scaleExp >= 0 {
+            estimatedCeiling = scaled * BigUInt(10).power(Int(scaleExp))
+        } else {
+            let denominator = BigUInt(10).power(Int(-scaleExp))
+            estimatedCeiling = (scaled + denominator - 1) / denominator
+        }
+
+        if estimatedCeiling >= cosmosMaxFeeUatom { return cosmosMaxFeeUatom }
+        if estimatedCeiling <= cosmosMinFeeUatom { return cosmosMinFeeUatom }
+        return estimatedCeiling
     }
 
     static func mimir(_ data: Data) throws -> [String: Int64] {

@@ -69,16 +69,30 @@ public extension Kit {
             chain: address.network.chain
         )
         try transactionManager.reconcileLocalTransactions()
-        let transactionSyncer = endpoints.midgardURLs.isEmpty ? nil : TransactionSyncer(
-            provider: MidgardProvider(
+        let historyProvider: (any IHistoryProvider)?
+        if address.network.isStandardCosmos {
+            historyProvider = CosmosRestHistoryProvider(
+                baseURLs: endpoints.families.map(\.cosmosRestURL),
+                requestTimeout: endpoints.requestTimeout,
+                clientId: endpoints.clientId
+            )
+        } else if !endpoints.midgardURLs.isEmpty {
+            historyProvider = MidgardProvider(
                 baseURLs: endpoints.midgardURLs,
                 requestTimeout: endpoints.requestTimeout,
                 clientId: endpoints.clientId
-            ),
-            repository: transactionRepository,
-            transactionManager: transactionManager,
-            address: address
-        )
+            )
+        } else {
+            historyProvider = nil
+        }
+        let transactionSyncer = historyProvider.map {
+            TransactionSyncer(
+                provider: $0,
+                repository: transactionRepository,
+                transactionManager: transactionManager,
+                address: address
+            )
+        }
         let transactionSender = TransactionSender(
             address: address,
             persistenceNamespace: namespace,
@@ -201,17 +215,32 @@ public extension Kit {
             chain: address.network.chain
         )
         try transactionManager.reconcileLocalTransactions()
-        let transactionSyncer = endpoints.midgardURLs.isEmpty ? nil : TransactionSyncer(
-            provider: MidgardProvider(
+        let historyProvider: (any IHistoryProvider)?
+        if address.network.isStandardCosmos {
+            historyProvider = CosmosRestHistoryProvider(
+                baseURLs: endpoints.families.map(\.cosmosRestURL),
+                requestTimeout: endpoints.requestTimeout,
+                clientId: endpoints.clientId,
+                transport: adapter
+            )
+        } else if !endpoints.midgardURLs.isEmpty {
+            historyProvider = MidgardProvider(
                 baseURLs: endpoints.midgardURLs,
                 requestTimeout: endpoints.requestTimeout,
                 clientId: endpoints.clientId,
                 transport: adapter
-            ),
-            repository: transactionRepository,
-            transactionManager: transactionManager,
-            address: address
-        )
+            )
+        } else {
+            historyProvider = nil
+        }
+        let transactionSyncer = historyProvider.map {
+            TransactionSyncer(
+                provider: $0,
+                repository: transactionRepository,
+                transactionManager: transactionManager,
+                address: address
+            )
+        }
         let transactionSender = TransactionSender(
             address: address,
             persistenceNamespace: namespace,

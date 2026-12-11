@@ -3,9 +3,13 @@ import Foundation
 public struct DerivationPath: Hashable, Sendable {
     public static let defaultAccount = DerivationPath(rawValue: "m/44'/931'/0'/0/0")
 
+    public static func defaultAccount(for network: Network) -> DerivationPath {
+        DerivationPath(rawValue: "m/44'/\(network.coinType)'/0'/0/0")
+    }
+
     public let rawValue: String
 
-    public init(_ raw: String) throws {
+    public init(_ raw: String, coinType: UInt32 = 931) throws {
         let components = raw.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard components.count == 6 else {
             throw DerivationPathError.invalidComponentCount
@@ -16,7 +20,7 @@ public struct DerivationPath: Hashable, Sendable {
         guard components[1] == "44'" else {
             throw DerivationPathError.invalidPurpose
         }
-        guard components[2] == "931'" else {
+        guard components[2] == "\(coinType)'" else {
             throw DerivationPathError.invalidCoinType
         }
         guard Self.isHardenedDecimal(components[3]) else {
@@ -32,6 +36,10 @@ public struct DerivationPath: Hashable, Sendable {
             throw DerivationPathError.invalidIndex
         }
         rawValue = raw
+    }
+
+    public init(_ raw: String, network: Network) throws {
+        try self.init(raw, coinType: network.coinType)
     }
 
     private init(rawValue: String) {

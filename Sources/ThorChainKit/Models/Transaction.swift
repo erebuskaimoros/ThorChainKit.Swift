@@ -35,10 +35,9 @@ public struct Transaction: Equatable, Sendable {
     public let fee: BigUInt?
 
     public var isPending: Bool { status == "pending" }
-    /// Midgard currently documents `success` and `refund` as finalized action
-    /// statuses. An unknown future status remains visible but never proves that
-    /// a locally broadcast transaction can be removed.
-    var isTerminal: Bool { ["success", "refund"].contains(status) }
+    /// Finalized transaction statuses. An unknown future status remains visible
+    /// but never proves that a locally broadcast transaction can be removed.
+    var isTerminal: Bool { ["success", "refund", "failed"].contains(status) }
 
     public init(
         transactionId: TransactionID,
