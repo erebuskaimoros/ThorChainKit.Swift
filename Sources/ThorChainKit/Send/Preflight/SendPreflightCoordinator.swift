@@ -90,8 +90,10 @@ final class SendPreflightCoordinator: @unchecked Sendable {
 
     func prepareQuote(request: SendQuoteRequest) async throws -> PreparedQuote {
         try Task.checkCancellation()
-        if request.recipient == nil, request.sender.network.isStandardCosmos {
-            throw SendError.operationUnavailable
+        if request.sender.network.isStandardCosmos {
+            guard request.recipient != nil, request.denom == .uatom else {
+                throw SendError.operationUnavailable
+            }
         }
         try policy.validate(memo: request.memo)
         if let recipient = request.recipient, recipient.network != request.sender.network { throw SendError.invalidRecipient }
@@ -203,8 +205,10 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         guard height == lease.commonReadHeight else { throw SendError.heightUnproven }
         guard lease.verifiedChainId == network.expectedChainId else { throw SendError.policyUnavailable }
         let chain = network.chain
-        if chain.isStandardCosmos, request.recipient == nil {
-            throw SendError.operationUnavailable
+        if chain.isStandardCosmos {
+            guard request.recipient != nil, request.denom == .uatom else {
+                throw SendError.operationUnavailable
+            }
         }
         let family = lease.family
         let route: @Sendable (String) throws -> SendManifestRoute = { name in
@@ -307,7 +311,7 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         let forbidden = try ForbiddenModuleAddressSet(network: network)
         let classification: RecipientAccountClassification
         if let recipient, let requested = request.recipient {
-            let recipientPayload = try CosmosQueryCodec.decodeAccountPayload(recipient.value)
+            let recipientPayload = try CosmosQueryCodec.decodeAccountPayload(recipient.value, requireSecp256k1PublicKey: false)
             let recipientResponse = RecipientAccountResponse(height: height, code: recipient.code, codespace: recipient.codespace, type: recipientPayload?.typeURL, address: recipientPayload?.address, value: recipient.value)
             classification = try RecipientAccountClassifier.classify(recipientResponse, expectedHeight: height, recipient: requested.raw, forbidden: forbidden)
         } else {

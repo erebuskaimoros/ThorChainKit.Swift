@@ -35,7 +35,7 @@ enum CosmosQueryCodec {
         return response.account.value
     }
 
-    static func decodeAccountPayload(_ data: Data) throws -> AccountPayload? {
+    static func decodeAccountPayload(_ data: Data, requireSecp256k1PublicKey: Bool = true) throws -> AccountPayload? {
         guard !data.isEmpty else { return nil }
         let response = try Cosmos_Auth_V1beta1_QueryAccountResponse(serializedBytes: data)
         guard try response.serializedData() == data else { throw SendError.accountUnavailable }
@@ -77,15 +77,23 @@ enum CosmosQueryCodec {
         let publicKeyTypeURL: String?
         let publicKeyData: Data?
         if account.hasPubKey {
-            guard account.pubKey.typeURL == "/cosmos.crypto.secp256k1.PubKey", !account.pubKey.value.isEmpty else {
-                throw SendError.accountUnavailable
+            if requireSecp256k1PublicKey || account.pubKey.typeURL == "/cosmos.crypto.secp256k1.PubKey" {
+                guard account.pubKey.typeURL == "/cosmos.crypto.secp256k1.PubKey", !account.pubKey.value.isEmpty else {
+                    throw SendError.accountUnavailable
+                }
+                let publicKey = try Cosmos_Crypto_Secp256k1_PubKey(serializedBytes: account.pubKey.value)
+                guard publicKey.key.count == 33, publicKey.key.first == 2 || publicKey.key.first == 3 else {
+                    throw SendError.accountUnavailable
+                }
+                publicKeyTypeURL = account.pubKey.typeURL
+                publicKeyData = publicKey.key
+            } else {
+                guard !account.pubKey.typeURL.isEmpty else {
+                    throw SendError.accountUnavailable
+                }
+                publicKeyTypeURL = account.pubKey.typeURL
+                publicKeyData = account.pubKey.value.isEmpty ? nil : account.pubKey.value
             }
-            let publicKey = try Cosmos_Crypto_Secp256k1_PubKey(serializedBytes: account.pubKey.value)
-            guard publicKey.key.count == 33, publicKey.key.first == 2 || publicKey.key.first == 3 else {
-                throw SendError.accountUnavailable
-            }
-            publicKeyTypeURL = account.pubKey.typeURL
-            publicKeyData = publicKey.key
         } else {
             publicKeyTypeURL = nil
             publicKeyData = nil

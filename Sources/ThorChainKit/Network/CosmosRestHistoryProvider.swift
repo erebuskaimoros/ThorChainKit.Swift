@@ -220,9 +220,11 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
                         nextPage: hasMore ? page + 1 : 0,
                         oldestTimestampNanos: oldestTimestampNanos
                     )
-                case 400 where page > 1:
+                case 400 where page > 1 && Self.isPageOutOfRangeErrorBody(data):
                     // CometBFT/Cosmos LCD rejects out-of-range pages (page > maxPage) with 400.
-                    // Past page 1, treat this stream as exhausted rather than failing sync.
+                    // Only treat this stream as exhausted when the body explicitly reports an
+                    // out-of-range page; unrelated 400 errors must fail so the backfill cursor
+                    // is preserved instead of silently truncating history.
                     return .exhausted
                 case 429, 500 ... 599:
                     throw MidgardProviderError.unavailable
@@ -251,6 +253,23 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
         } catch {
             throw MidgardProviderError.unavailable
         }
+    }
+
+    private static let pageOutOfRangeMarkers = [
+        "page should be within",
+        "out of range",
+        "exceeds",
+        "page number",
+        "greater than",
+    ]
+
+    static func isPageOutOfRangeErrorBody(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let body = String(data: data, encoding: .utf8)?.lowercased()
+        else {
+            return false
+        }
+        return pageOutOfRangeMarkers.contains { body.contains($0) }
     }
 
     private static func isJSON(_ value: String?) -> Bool {

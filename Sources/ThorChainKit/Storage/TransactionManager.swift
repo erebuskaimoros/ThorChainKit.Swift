@@ -90,13 +90,17 @@ final class TransactionManager: @unchecked Sendable {
         if changed { process(initial: false) }
     }
 
-    private static func localTransaction(_ record: SendJournalRecord, chain: Network.Chain) -> Transaction? {
+    static func localTransaction(_ record: SendJournalRecord, chain: Network.Chain) -> Transaction? {
         let amount = BigUInt(record.amount)
         guard record.state != .rejected, amount > 0 else { return nil }
         let nanoseconds = Int64(record.createdAt.timeIntervalSince1970 * 1_000_000_000)
         // Midgard notation, because the record that replaces this one will use it. A bare
-        // bank denom like "tcy" would never match its own confirmation.
-        let asset = (try? chain.asset(for: record.denom.rawValue))?.description ?? chain.nativeAsset.description
+        // bank denom like "tcy" would never match its own confirmation. Never fall back to
+        // `chain.nativeAsset` for unknown denoms (e.g. an IBC denom on Cosmos Hub must not
+        // be mislabeled as GAIA.ATOM).
+        guard let asset = (try? chain.asset(for: record.denom.rawValue))?.description else {
+            return nil
+        }
         return Transaction(
             transactionId: record.transactionID,
             blockHeight: 0,

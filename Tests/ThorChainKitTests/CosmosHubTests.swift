@@ -1165,6 +1165,377 @@ final class CosmosHubTests: XCTestCase {
         XCTAssertEqual(try CosmosRestHistoryProvider.parseTimestampNanoseconds("1970-01-01T00:00:01Z"), 1_000_000_000)
     }
 
+    func testMultisigRecipientAllowedWhileSenderRequiresSecp256k1AndModuleStillRejected() async throws {
+        let sender = try Address(expectedAddress, network: .cosmosMainnet)
+        let recipient = try Address(recipientAddress, network: .cosmosMainnet)
+        let moduleRecipient = try Address("cosmos17xpfvakm2amg962yls6f84z3kell8c5lserqta", network: .cosmosMainnet)
+
+        // Build a BaseAccount carrying /cosmos.crypto.multisig.LegacyAminoPubKey
+        var multisigAccount = Cosmos_Auth_V1beta1_BaseAccount()
+        multisigAccount.address = recipient.raw
+        multisigAccount.accountNumber = 777
+        multisigAccount.sequence = 3
+        multisigAccount.pubKey.typeURL = "/cosmos.crypto.multisig.LegacyAminoPubKey"
+        multisigAccount.pubKey.value = Data([0x08, 0x02, 0x12, 0x04, 0xAA, 0xBB, 0xCC, 0xDD])
+        var multisigResp = Cosmos_Auth_V1beta1_QueryAccountResponse()
+        multisigResp.account.typeURL = "/cosmos.auth.v1beta1.BaseAccount"
+        multisigResp.account.value = try multisigAccount.serializedData()
+        let multisigData = try multisigResp.serializedData()
+
+        // 1. Direct codec: sender mode (default requireSecp256k1PublicKey: true) rejects multisig
+        XCTAssertThrowsError(try CosmosQueryCodec.decodeAccountPayload(multisigData)) { error in
+            XCTAssertEqual(error as? SendError, .accountUnavailable)
+        }
+        // Recipient mode (requireSecp256k1PublicKey: false) decodes multisig BaseAccount cleanly
+        let decodedRecipient = try XCTUnwrap(CosmosQueryCodec.decodeAccountPayload(multisigData, requireSecp256k1PublicKey: false))
+        XCTAssertEqual(decodedRecipient.typeURL, "/cosmos.auth.v1beta1.BaseAccount")
+        XCTAssertEqual(decodedRecipient.address, recipient.raw)
+        XCTAssertEqual(decodedRecipient.publicKeyTypeURL, "/cosmos.crypto.multisig.LegacyAminoPubKey")
+        XCTAssertEqual(decodedRecipient.publicKeyData, Data([0x08, 0x02, 0x12, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]))
+
+        // 2. Full preflight: multisig recipient classifies as .user and succeeds
+        let family = try EndpointFamilyDescriptor(
+            id: "PublicNode",
+            cosmosRestURL: URL(string: "https://cosmos-rest.publicnode.com")!,
+            cometBftURL: URL(string: "https://cosmos-rpc.publicnode.com")!
+        )
+        let lease = EndpointLease(
+            family: family,
+            verifiedChainId: "cosmoshub-4",
+            cosmosReadHeight: 24_000_000,
+            cometReferenceHeight: 24_000_000,
+            poolGeneration: 1
+        )
+        var senderAccount = Cosmos_Auth_V1beta1_BaseAccount()
+        senderAccount.address = sender.raw
+        senderAccount.accountNumber = 123
+        senderAccount.sequence = 7
+        var senderResp = Cosmos_Auth_V1beta1_QueryAccountResponse()
+        senderResp.account.typeURL = "/cosmos.auth.v1beta1.BaseAccount"
+        senderResp.account.value = try senderAccount.serializedData()
+        let senderData = try senderResp.serializedData()
+
+        let runtime = TransactionSender(address: sender)
+        await runtime.activate(generation: 1)
+
+        let multisigRecipientTransport = CosmosPreflightTransport(
+            height: 24_000_000,
+            account: senderData,
+            recipient: multisigData,
+            feemarketStatus: 200,
+            feemarketBody: #"{"prices":[{"denom":"uatom","amount":"0.01"}]}"#
+        )
+        let coordinator = SendPreflightCoordinator(
+            runtime: runtime,
+            provider: ThorNodeSendPreflightProvider(
+                node: ThorNodeSendClient(transport: multisigRecipientTransport),
+                leaseProvider: { lease },
+                network: .cosmosMainnet,
+                runtime: runtime
+            )
+        )
+        let prepared = try await coordinator.prepareQuote(
+            request: SendQuoteRequest(sender: sender, recipient: recipient, amount: .exact(500_000), denom: .uatom)
+        )
+        XCTAssertEqual(prepared.snapshot.recipientClassification, .user)
+        XCTAssertEqual(prepared.snapshot.recipient, recipient.raw)
+
+        // 3. Full preflight: sender account with multisig pubkey MUST still fail with .accountUnavailable
+        var multisigSender = Cosmos_Auth_V1beta1_BaseAccount()
+        multisigSender.address = sender.raw
+        multisigSender.accountNumber = 123
+        multisigSender.sequence = 7
+        multisigSender.pubKey.typeURL = "/cosmos.crypto.multisig.LegacyAminoPubKey"
+        multisigSender.pubKey.value = Data([0x08, 0x02])
+        var multisigSenderResp = Cosmos_Auth_V1beta1_QueryAccountResponse()
+        multisigSenderResp.account.typeURL = "/cosmos.auth.v1beta1.BaseAccount"
+        multisigSenderResp.account.value = try multisigSender.serializedData()
+
+        let multisigSenderTransport = try CosmosPreflightTransport(
+            height: 24_000_000,
+            account: multisigSenderResp.serializedData(),
+            recipient: multisigData,
+            feemarketStatus: 200,
+            feemarketBody: #"{"prices":[{"denom":"uatom","amount":"0.01"}]}"#
+        )
+        let multisigSenderCoordinator = SendPreflightCoordinator(
+            runtime: runtime,
+            provider: ThorNodeSendPreflightProvider(
+                node: ThorNodeSendClient(transport: multisigSenderTransport),
+                leaseProvider: { lease },
+                network: .cosmosMainnet,
+                runtime: runtime
+            )
+        )
+        do {
+            _ = try await multisigSenderCoordinator.prepareQuote(
+                request: SendQuoteRequest(sender: sender, recipient: recipient, amount: .exact(500_000), denom: .uatom)
+            )
+            XCTFail("Expected multisig sender account rejection")
+        } catch let error as SendError {
+            XCTAssertEqual(error, .accountUnavailable)
+        }
+
+        // 4. Full preflight: ModuleAccount recipient (even with requireSecp256k1PublicKey: false) is still rejected
+        var moduleBase = Cosmos_Auth_V1beta1_BaseAccount()
+        moduleBase.address = moduleRecipient.raw
+        var moduleAcc = Cosmos_Auth_V1beta1_ModuleAccount()
+        moduleAcc.baseAccount = moduleBase
+        moduleAcc.name = "fee_collector"
+        var moduleResp = Cosmos_Auth_V1beta1_QueryAccountResponse()
+        moduleResp.account.typeURL = "/cosmos.auth.v1beta1.ModuleAccount"
+        moduleResp.account.value = try moduleAcc.serializedData()
+        let moduleData = try moduleResp.serializedData()
+
+        let decodedModule = try XCTUnwrap(CosmosQueryCodec.decodeAccountPayload(moduleData, requireSecp256k1PublicKey: false))
+        XCTAssertEqual(decodedModule.typeURL, "/cosmos.auth.v1beta1.ModuleAccount")
+
+        let moduleTransport = CosmosPreflightTransport(
+            height: 24_000_000,
+            account: senderData,
+            recipient: moduleData,
+            feemarketStatus: 200,
+            feemarketBody: #"{"prices":[{"denom":"uatom","amount":"0.01"}]}"#
+        )
+        let moduleCoordinator = SendPreflightCoordinator(
+            runtime: runtime,
+            provider: ThorNodeSendPreflightProvider(
+                node: ThorNodeSendClient(transport: moduleTransport),
+                leaseProvider: { lease },
+                network: .cosmosMainnet,
+                runtime: runtime
+            )
+        )
+        do {
+            _ = try await moduleCoordinator.prepareQuote(
+                request: SendQuoteRequest(sender: sender, recipient: moduleRecipient, amount: .exact(100), denom: .uatom)
+            )
+            XCTFail("Expected module recipient rejection")
+        } catch let error as SendError {
+            XCTAssertEqual(error, .recipientIsModule)
+        }
+    }
+
+    func testCosmosRejectsNonUatomDenomsAtKitPreflightDirectSignAndLocalHistory() async throws {
+        let seed = try XCTUnwrap(Mnemonic.seed(mnemonic: goldenMnemonic.split(separator: " ").map(String.init)))
+        let signer = try Signer.instance(seed: seed, network: .cosmosMainnet)
+        let sender = try Address(expectedAddress, network: .cosmosMainnet)
+        let recipient = try Address(recipientAddress, network: .cosmosMainnet)
+        let ibcDenom = try Denom(rawValue: "ibc/27394FB092D2ECCD56123C74F36E4C1F926001CEADA9CA97EA622B25F41E5EB2")
+        let nonUatomDenoms = [ibcDenom, Denom.rune, Denom.cacao]
+
+        // 1. Kit.quote rejects IBC / non-uatom denoms immediately without touching transport
+        let family = try EndpointFamilyDescriptor(
+            id: "PublicNode",
+            cosmosRestURL: URL(string: "https://cosmos-rest.publicnode.com")!,
+            cometBftURL: URL(string: "https://cosmos-rpc.publicnode.com")!
+        )
+        let endpoints = try EndpointConfiguration(families: [family], midgardURLs: [])
+        let kitTransport = CosmosKitFixtureTransport(address: expectedAddress, recipient: recipientAddress, txHash: String(repeating: "A", count: 64))
+        let dbPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cosmos-denom-kit-\(UUID().uuidString).sqlite").path
+        let kit = try Kit.fixture(
+            address: sender,
+            walletId: "cosmos-denom-test",
+            endpoints: endpoints,
+            transport: kitTransport,
+            databasePath: dbPath,
+            observedAt: Date(timeIntervalSince1970: 1_796_968_800)
+        )
+
+        for badDenom in nonUatomDenoms {
+            do {
+                _ = try await kit.quote(to: recipient, amount: .exact(100), denom: badDenom)
+                XCTFail("Expected Kit.quote rejection for \(badDenom.rawValue)")
+            } catch let error as SendError {
+                XCTAssertEqual(error, .operationUnavailable, badDenom.rawValue)
+            }
+        }
+        let kitPaths = await kitTransport.paths
+        XCTAssertTrue(kitPaths.isEmpty)
+
+        // 2. SendPreflightCoordinator.prepareQuote rejects IBC / non-uatom denoms
+        let lease = EndpointLease(
+            family: family,
+            verifiedChainId: "cosmoshub-4",
+            cosmosReadHeight: 24_000_000,
+            cometReferenceHeight: 24_000_000,
+            poolGeneration: 1
+        )
+        let runtime = TransactionSender(address: sender)
+        await runtime.activate(generation: 1)
+        let preflightTransport = CosmosPreflightTransport(
+            height: 24_000_000,
+            account: Data(),
+            recipient: Data(),
+            feemarketStatus: 200,
+            feemarketBody: "{}"
+        )
+        let coordinator = SendPreflightCoordinator(
+            runtime: runtime,
+            provider: ThorNodeSendPreflightProvider(
+                node: ThorNodeSendClient(transport: preflightTransport),
+                leaseProvider: { lease },
+                network: .cosmosMainnet,
+                runtime: runtime
+            )
+        )
+        for badDenom in nonUatomDenoms {
+            do {
+                _ = try await coordinator.prepareQuote(
+                    request: SendQuoteRequest(sender: sender, recipient: recipient, amount: .exact(100), denom: badDenom)
+                )
+                XCTFail("Expected SendPreflightCoordinator rejection for \(badDenom.rawValue)")
+            } catch let error as SendError {
+                XCTAssertEqual(error, .operationUnavailable, badDenom.rawValue)
+            }
+        }
+        let preflightCalls = await preflightTransport.requests
+        XCTAssertTrue(preflightCalls.isEmpty)
+
+        // 3. DirectSignCodec.makeSignPayload rejects IBC / non-uatom denoms on Cosmos
+        for badDenom in nonUatomDenoms {
+            let badSnapshot = try makeCosmosSnapshot(
+                sender: sender.raw,
+                recipient: recipient.raw,
+                amount: 100,
+                nativeFee: 5_000,
+                denom: badDenom,
+                publicKey: signer.compressedPublicKey
+            )
+            let badQuote = try makeCosmosQuote(
+                sender: sender,
+                recipient: recipient,
+                amount: 100,
+                nativeFee: 5_000,
+                snapshot: badSnapshot
+            )
+            XCTAssertThrowsError(try DirectSignCodec.makeSignPayload(
+                snapshot: badSnapshot,
+                quote: PreparedQuote(quote: badQuote, snapshot: badSnapshot),
+                publicKey: signer.compressedPublicKey,
+                sequence: 1
+            ), badDenom.rawValue) { error in
+                XCTAssertEqual(error as? SendError, .operationUnavailable, badDenom.rawValue)
+            }
+        }
+
+        // 4. TransactionManager.localTransaction never falls back to GAIA.ATOM for IBC denoms
+        let txID = try XCTUnwrap(TransactionID(hash: String(repeating: "C", count: 64)))
+        let now = Date(timeIntervalSince1970: 1_796_968_800)
+        let ibcRecord = SendJournalRecord(
+            persistenceNamespace: "cosmos-test",
+            transactionID: txID,
+            signedTxRaw: Data([0x01]),
+            sender: sender.raw,
+            recipient: recipient.raw,
+            amount: SendMagnitude(100).data,
+            denom: ibcDenom,
+            quotedNativeFee: SendMagnitude(5_000).data,
+            memo: nil,
+            accountNumber: 1,
+            sequence: 1,
+            providerFamilyID: "PublicNode",
+            quoteHeight: 24_000_000,
+            state: .broadcasting,
+            broadcastGeneration: 1,
+            retryBlockedReason: nil,
+            checkTxCode: nil,
+            codespace: nil,
+            sanitizedLog: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        XCTAssertNil(TransactionManager.localTransaction(ibcRecord, chain: .cosmos))
+
+        let atomRecord = SendJournalRecord(
+            persistenceNamespace: "cosmos-test",
+            transactionID: txID,
+            signedTxRaw: Data([0x01]),
+            sender: sender.raw,
+            recipient: recipient.raw,
+            amount: SendMagnitude(100).data,
+            denom: .uatom,
+            quotedNativeFee: SendMagnitude(5_000).data,
+            memo: nil,
+            accountNumber: 1,
+            sequence: 1,
+            providerFamilyID: "PublicNode",
+            quoteHeight: 24_000_000,
+            state: .broadcasting,
+            broadcastGeneration: 1,
+            retryBlockedReason: nil,
+            checkTxCode: nil,
+            codespace: nil,
+            sanitizedLog: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        let atomTx = try XCTUnwrap(TransactionManager.localTransaction(atomRecord, chain: .cosmos))
+        XCTAssertEqual(atomTx.incoming.first?.asset, "GAIA.ATOM")
+        XCTAssertEqual(atomTx.outgoing.first?.asset, "GAIA.ATOM")
+    }
+
+    func testCosmosRestHistoryProviderStrict400OutOfRangeCheck() async throws {
+        // 1. Explicit CometBFT/Cosmos out-of-range 400 on page > 1 -> treated as exhausted
+        for outOfRangeBody in [
+            #"{"code":3,"message":"page should be within [1, 2] range"}"#,
+            #"{"code":3,"message":"requested page is Out Of Range"}"#,
+            #"{"code":3,"message":"page exceeds maximum"}"#,
+            #"{"code":3,"message":"invalid page number"}"#,
+            #"{"code":3,"message":"page is greater than total pages"}"#,
+        ] {
+            let transport = ScriptedCosmosHistoryTransport { _ in (400, outOfRangeBody) }
+            let provider = CosmosRestHistoryProvider(
+                baseURLs: [URL(string: "https://cosmos-rest.publicnode.com")!],
+                requestTimeout: 10,
+                clientId: nil,
+                transport: transport
+            )
+            let page = try await provider.fetchActions(address: expectedAddress, limit: 10, nextPageToken: "r:2,s:0", transactionID: nil)
+            XCTAssertTrue(page.actions.isEmpty, outOfRangeBody)
+            XCTAssertNil(page.nextPageToken, outOfRangeBody)
+        }
+
+        // 2. Generic/unrelated HTTP 400 on page > 1 -> MUST throw .clientStatus(400) so cursor is preserved
+        for generic400Body in [
+            #"{"code":3,"message":"bad request"}"#,
+            #"{"error":"invalid query parameter"}"#,
+            "",
+        ] {
+            let transport = ScriptedCosmosHistoryTransport { _ in (400, generic400Body) }
+            let provider = CosmosRestHistoryProvider(
+                baseURLs: [URL(string: "https://cosmos-rest.publicnode.com")!],
+                requestTimeout: 10,
+                clientId: nil,
+                transport: transport
+            )
+            do {
+                _ = try await provider.fetchActions(address: expectedAddress, limit: 10, nextPageToken: "r:2,s:0", transactionID: nil)
+                XCTFail("Expected clientStatus(400) for generic 400 body: \(generic400Body)")
+            } catch let error as MidgardProviderError {
+                XCTAssertEqual(error, .clientStatus(400), generic400Body)
+            }
+        }
+
+        // 3. Even an out-of-range body on page == 1 MUST throw .clientStatus(400)
+        let page1Transport = ScriptedCosmosHistoryTransport { _ in
+            (400, #"{"code":3,"message":"page should be within [1, 2] range"}"#)
+        }
+        let page1Provider = CosmosRestHistoryProvider(
+            baseURLs: [URL(string: "https://cosmos-rest.publicnode.com")!],
+            requestTimeout: 10,
+            clientId: nil,
+            transport: page1Transport
+        )
+        do {
+            _ = try await page1Provider.fetchActions(address: expectedAddress, limit: 10, nextPageToken: nil, transactionID: nil)
+            XCTFail("Expected clientStatus(400) on page 1")
+        } catch let error as MidgardProviderError {
+            XCTAssertEqual(error, .clientStatus(400))
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeCosmosSnapshot(
@@ -1173,6 +1544,7 @@ final class CosmosHubTests: XCTestCase {
         recipient: String,
         amount: BigUInt,
         nativeFee: BigUInt,
+        denom: Denom = .uatom,
         publicKey: Data
     ) throws -> SendSnapshot {
         try SendSnapshot(
@@ -1185,7 +1557,7 @@ final class CosmosHubTests: XCTestCase {
             sequence: 1,
             amount: amount,
             nativeFee: nativeFee,
-            denom: .uatom,
+            denom: denom,
             mimir: MimirSnapshot(haltChainGlobal: -1, nodePauseChainGlobal: -1, haltNativeChain: -1, solvencyHaltNativeChain: -1),
             memoMaximumBytes: 256,
             policyRevision: "cosmoshub-4-module-addresses-v1",

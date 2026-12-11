@@ -9,6 +9,9 @@ public extension Kit {
     /// a Maya kit.
     func quote(to recipient: Address, amount: SendAmount, memo: String? = nil, denom: Denom? = nil) async throws -> SendQuote {
         let denom = denom ?? network.nativeDenom
+        if network.isStandardCosmos, denom != .uatom {
+            throw SendError.operationUnavailable
+        }
         if let preflight {
             return try await preflight.prepareQuote(
                 request: SendQuoteRequest(

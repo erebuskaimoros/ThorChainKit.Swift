@@ -63,6 +63,7 @@ enum DirectSignCodec {
             || snapshot.chainID == Network.cosmosMainnet.expectedChainId
         if isCosmos {
             guard snapshot.chainID == Network.cosmosMainnet.expectedChainId,
+                  snapshot.denom == .uatom,
                   snapshot.nativeFee >= SendRouteDecoders.cosmosMinFeeUatom,
                   snapshot.nativeFee <= SendRouteDecoders.cosmosMaxFeeUatom
             else { throw SendError.operationUnavailable }
