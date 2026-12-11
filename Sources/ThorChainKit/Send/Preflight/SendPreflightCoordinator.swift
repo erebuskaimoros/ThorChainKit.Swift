@@ -377,10 +377,12 @@ enum SendRouteDecoders {
     }
 
     // Exact parity with Android ThornodeApiProvider.computeCosmosFee:
-    //   fee = ceil(gasPrice * 1.5 * 200_000), clamped to [1_500, 500_000] uatom.
+    //   fee = ceil(gasPrice * 1.5 * 200_000), floor-clamped to 1_500 uatom, and REJECTED
+    //   (returning nil so callers fall back to cosmosDefaultFeeUatom = 5_000 uatom) whenever
+    //   the computed fee exceeds cosmosMaxFeeUatom (500_000 uatom).
     // Parses decimal / scientific notation using exact integer arithmetic (no floating-point
-    // precision loss) and clamps against bounds BEFORE scaling so extreme exponents cannot
-    // cause excessive allocation or DoS.
+    // precision loss) and checks bounds BEFORE scaling so extreme exponents cannot cause
+    // excessive allocation or DoS.
     static func computeCosmosFee(_ gasPriceString: String?) -> BigUInt? {
         guard let trimmed = gasPriceString?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
@@ -471,7 +473,7 @@ enum SendRouteDecoders {
             return nil
         }
 
-        if expClampedHigh { return cosmosMaxFeeUatom }
+        if expClampedHigh { return nil }
         if expClampedLow { return cosmosMinFeeUatom }
 
         let sigString = String(decoding: combined[firstNonZero...], as: UTF8.self)
@@ -484,7 +486,7 @@ enum SendRouteDecoders {
         let digitCount = Int64(String(scaled).count)
 
         if digitCount - 1 + scaleExp >= 6 { // >= 1_000_000 > 500_000
-            return cosmosMaxFeeUatom
+            return nil
         }
         if digitCount + scaleExp <= 3 { // < 1_000 < 1_500
             return cosmosMinFeeUatom
@@ -498,7 +500,7 @@ enum SendRouteDecoders {
             estimatedCeiling = (scaled + denominator - 1) / denominator
         }
 
-        if estimatedCeiling >= cosmosMaxFeeUatom { return cosmosMaxFeeUatom }
+        if estimatedCeiling > cosmosMaxFeeUatom { return nil }
         if estimatedCeiling <= cosmosMinFeeUatom { return cosmosMinFeeUatom }
         return estimatedCeiling
     }

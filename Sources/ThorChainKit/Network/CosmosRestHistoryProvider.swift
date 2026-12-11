@@ -30,7 +30,7 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
         nextPageToken: String? = nil,
         transactionID: TransactionID? = nil
     ) async throws -> MidgardActionPage {
-        guard !address.isEmpty, (1 ... 50).contains(limit), !baseURLs.isEmpty else {
+        guard Self.isValidQueryAddress(address), (1 ... 50).contains(limit), !baseURLs.isEmpty else {
             throw MidgardProviderError.invalidResponse
         }
         if let transactionID {
@@ -133,10 +133,10 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
                     )
                 case 404:
                     return MidgardActionPage(actions: [], nextPageToken: nil)
+                case 429, 500 ... 599:
+                    throw MidgardProviderError.unavailable
                 case 400 ..< 500:
                     throw MidgardProviderError.clientStatus(response.statusCode)
-                case 500 ... 599:
-                    throw MidgardProviderError.unavailable
                 default:
                     throw MidgardProviderError.invalidResponse
                 }
@@ -224,10 +224,10 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
                     // CometBFT/Cosmos LCD rejects out-of-range pages (page > maxPage) with 400.
                     // Past page 1, treat this stream as exhausted rather than failing sync.
                     return .exhausted
+                case 429, 500 ... 599:
+                    throw MidgardProviderError.unavailable
                 case 400 ..< 500:
                     throw MidgardProviderError.clientStatus(response.statusCode)
-                case 500 ... 599:
-                    throw MidgardProviderError.unavailable
                 default:
                     throw MidgardProviderError.invalidResponse
                 }
@@ -256,6 +256,19 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
     private static func isJSON(_ value: String?) -> Bool {
         guard let value else { return false }
         return value.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "application/json"
+    }
+
+    private static func isValidQueryAddress(_ address: String) -> Bool {
+        guard !address.isEmpty,
+              address.utf8.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) }),
+              let decoded = try? Bech32Codec.decode(address),
+              let payload = try? BitConversion.convert(decoded.words, fromBits: 5, toBits: 8, pad: false),
+              payload.count == 20,
+              Bech32Codec.encode(hrp: decoded.hrp, words: decoded.words) == address
+        else {
+            return false
+        }
+        return true
     }
 
     struct Cursor: Equatable, Sendable {
@@ -325,8 +338,9 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
         let type = code == 0 ? "send" : "failed"
         let status = code == 0 ? "success" : "failed"
 
-        let tx = txResponse.tx ?? fallbackTx
-        guard let body = tx?.body,
+        let body = txResponse.tx?.body ?? fallbackTx?.body
+        let authInfo = txResponse.tx?.authInfo ?? fallbackTx?.authInfo
+        guard let body,
               let messages = body.messages,
               !messages.isEmpty
         else {
@@ -383,7 +397,7 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
         if let memo = body.memo, !memo.isEmpty {
             sendMetadata["memo"] = .string(memo)
         }
-        if let feeCoins = tx?.authInfo?.fee?.amount,
+        if let feeCoins = authInfo?.fee?.amount,
            let uatomFee = feeCoins.first(where: { $0.denom == Denom.uatom.rawValue }),
            let feeAmount = uatomFee.amount,
            !feeAmount.isEmpty,
@@ -507,12 +521,12 @@ struct CosmosRestHistoryProvider: IHistoryProvider, Sendable {
 
         let days = Self.daysFromCivil(year: year, month: month, day: day)
         let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offsetSeconds
-        guard seconds >= 0 else { throw MidgardProviderError.invalidResponse }
+        guard seconds > 0 else { throw MidgardProviderError.invalidResponse }
 
         let (secNanos, mulOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
         guard !mulOverflow else { throw MidgardProviderError.invalidResponse }
         let (totalNanos, addOverflow) = secNanos.addingReportingOverflow(nanos)
-        guard !addOverflow, totalNanos >= 0 else { throw MidgardProviderError.invalidResponse }
+        guard !addOverflow, totalNanos > 0 else { throw MidgardProviderError.invalidResponse }
         return totalNanos
     }
 

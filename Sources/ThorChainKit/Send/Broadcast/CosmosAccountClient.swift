@@ -42,22 +42,48 @@ struct CosmosAccountClient: Sendable {
         guard (try? StrictJSONEnvelopeDecoder.validateJSONDocument(data)) != nil,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let account = object["account"] as? [String: Any],
-              account["@type"] as? String != "/cosmos.auth.v1beta1.ModuleAccount"
+              let accountType = account["@type"] as? String
         else {
             throw SendError.accountUnavailable
         }
-        // vesting accounts nest the base account one level deeper; module/eth-style
-        // accounts nest it directly
-        let fields = (account["base_vesting_account"] as? [String: Any])?["base_account"] as? [String: Any]
-            ?? account["base_account"] as? [String: Any]
-            ?? account
+        let fields: [String: Any]
+        switch accountType {
+        case "/cosmos.auth.v1beta1.BaseAccount":
+            fields = account
+        case "/cosmos.vesting.v1beta1.BaseVestingAccount":
+            guard let baseAccount = account["base_account"] as? [String: Any] else {
+                throw SendError.accountUnavailable
+            }
+            fields = baseAccount
+        case "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
+             "/cosmos.vesting.v1beta1.DelayedVestingAccount",
+             "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
+             "/cosmos.vesting.v1beta1.PermanentLockedAccount":
+            guard let baseVesting = account["base_vesting_account"] as? [String: Any],
+                  let baseAccount = baseVesting["base_account"] as? [String: Any]
+            else {
+                throw SendError.accountUnavailable
+            }
+            fields = baseAccount
+        default:
+            throw SendError.accountUnavailable
+        }
         guard let accountAddress = fields["address"] as? String, accountAddress == address,
-              let accountNumberString = fields["account_number"] as? String, let accountNumber = UInt64(accountNumberString),
-              let sequenceString = fields["sequence"] as? String, let sequence = UInt64(sequenceString)
+              let accountNumber = Self.parseCanonicalUInt64(fields["account_number"] as? String),
+              let sequence = Self.parseCanonicalUInt64(fields["sequence"] as? String)
         else {
             throw SendError.accountUnavailable
         }
         return SendAccountInfo(accountNumber: accountNumber, sequence: sequence)
+    }
+
+    private static func parseCanonicalUInt64(_ raw: String?) -> UInt64? {
+        guard let s = raw, !s.isEmpty,
+              s == "0" || (s.first != "0" && s.utf8.allSatisfy { (48 ... 57).contains($0) })
+        else {
+            return nil
+        }
+        return UInt64(s)
     }
 
     private static func isJSON(_ value: String?) -> Bool {

@@ -281,11 +281,24 @@ final class CosmosHubTests: XCTestCase {
         XCTAssertEqual(SendRouteDecoders.computeCosmosFee("0.0050001"), 1_501)
         // Floor clamp to 1_500 uatom
         XCTAssertEqual(SendRouteDecoders.computeCosmosFee("0.0001"), 1_500)
+        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("1e-2147483647"), 1_500)
         XCTAssertEqual(SendRouteDecoders.computeCosmosFee("1e-99999999999999999999"), 1_500)
-        // Cap clamp to 500_000 uatom (including extreme scientific notation DoS vectors)
-        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("5.0"), 500_000)
-        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("1e999999999999999999999999"), 500_000)
-        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("9.99e100000"), 500_000)
+        // Exact upper boundary 500_000 uatom (ceil(1.666666... * 300_000) == 500_000) is accepted
+        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("1.666666"), 500_000)
+        XCTAssertEqual(SendRouteDecoders.computeCosmosFee("1.666666666666666666"), 500_000)
+        // Above upper boundary or absurd/DoS gas prices MUST return nil (so callers fall back to 5_000 uatom)
+        for excessive in [
+            "1.666667",
+            "5.0",
+            "100",
+            "1e9999999",
+            "1e999999999999999999999999",
+            "9.99e100000",
+        ] {
+            XCTAssertNil(SendRouteDecoders.computeCosmosFee(excessive), "should reject excessive gas price: \(excessive)")
+            let excessiveJSON = Data(#"{"prices":[{"denom":"uatom","amount":"\#(excessive)"}]}"#.utf8)
+            XCTAssertThrowsError(try SendRouteDecoders.feemarketGasPriceFee(excessiveJSON), "feemarketGasPriceFee should throw for: \(excessive)")
+        }
 
         // Rejected inputs
         for invalid in [
@@ -398,7 +411,8 @@ final class CosmosHubTests: XCTestCase {
         XCTAssertEqual(preflightRoutes, ["account", "network-fee", "recipient-account"])
         XCTAssertFalse(preflightRequests.contains { $0.url?.path.contains("mimir") == true })
         XCTAssertFalse(preflightRequests.contains { $0.url?.path.contains("thorchain") == true })
-        XCTAssertEqual(try await coordinator.estimateFee(), 7_500)
+        let estimatedFee = try await coordinator.estimateFee()
+        XCTAssertEqual(estimatedFee, 7_500)
 
         // 2. Feemarket 404 -> safely falls back to 5_000 uatom instead of failing send
         let fallbackTransport = try CosmosPreflightTransport(
@@ -419,7 +433,32 @@ final class CosmosHubTests: XCTestCase {
             request: SendQuoteRequest(sender: sender, recipient: recipient, amount: .exact(1_000_000), denom: .uatom)
         )
         XCTAssertEqual(fallbackPrepared.quote.nativeFee, 5_000)
-        XCTAssertEqual(try await fallbackCoordinator.estimateFee(), 5_000)
+        let fallbackEstimatedFee = try await fallbackCoordinator.estimateFee()
+        XCTAssertEqual(fallbackEstimatedFee, 5_000)
+
+        // 2b. Adversarial/absurd feemarket gas prices ("5.0", "100", "1e9999999") -> fall back to 5_000 uatom
+        for absurdPrice in ["5.0", "100", "1e9999999"] {
+            let absurdTransport = try CosmosPreflightTransport(
+                height: 24_000_000,
+                account: senderResp.serializedData(),
+                recipient: recipientResp.serializedData(),
+                feemarketStatus: 200,
+                feemarketBody: #"{"prices":[{"denom":"uatom","amount":"\#(absurdPrice)"}]}"#
+            )
+            let absurdProvider = ThorNodeSendPreflightProvider(
+                node: ThorNodeSendClient(transport: absurdTransport),
+                leaseProvider: { lease },
+                network: .cosmosMainnet,
+                runtime: runtime
+            )
+            let absurdCoordinator = SendPreflightCoordinator(runtime: runtime, provider: absurdProvider)
+            let absurdPrepared = try await absurdCoordinator.prepareQuote(
+                request: SendQuoteRequest(sender: sender, recipient: recipient, amount: .exact(1_000_000), denom: .uatom)
+            )
+            XCTAssertEqual(absurdPrepared.quote.nativeFee, 5_000, "prepareQuote should fall back for \(absurdPrice)")
+            let absurdEstimatedFee = try await absurdCoordinator.estimateFee()
+            XCTAssertEqual(absurdEstimatedFee, 5_000, "estimateFee should fall back for \(absurdPrice)")
+        }
 
         // 3. Pinned Cosmos Hub module recipient (fee_collector) rejected with recipientIsModule
         var moduleBase = Cosmos_Auth_V1beta1_BaseAccount()
@@ -831,6 +870,299 @@ final class CosmosHubTests: XCTestCase {
         XCTAssertEqual(txs[0].incoming.first?.asset, "GAIA.ATOM")
         let requestedPaths = await transport.paths
         XCTAssertFalse(requestedPaths.contains { $0.contains("/thorchain/") || $0.contains("/mayachain/") })
+    }
+
+    // MARK: - Security Audit Hardening Tests
+
+    func testDirectSignCodecEnforcesExactCosmosFeeBounds() throws {
+        let seed = try XCTUnwrap(Mnemonic.seed(mnemonic: goldenMnemonic.split(separator: " ").map(String.init)))
+        let signer = try Signer.instance(seed: seed, network: .cosmosMainnet)
+        let sender = try Address(expectedAddress, network: .cosmosMainnet)
+        let recipient = try Address(recipientAddress, network: .cosmosMainnet)
+
+        // Exact lower and upper bounds succeed
+        for validFee: BigUInt in [SendRouteDecoders.cosmosMinFeeUatom, SendRouteDecoders.cosmosMaxFeeUatom] {
+            let snapshot = try makeCosmosSnapshot(
+                sender: sender.raw,
+                recipient: recipient.raw,
+                amount: 100,
+                nativeFee: validFee,
+                publicKey: signer.compressedPublicKey
+            )
+            let quote = try makeCosmosQuote(
+                sender: sender,
+                recipient: recipient,
+                amount: 100,
+                nativeFee: validFee,
+                snapshot: snapshot
+            )
+            let payload = try DirectSignCodec.makeSignPayload(
+                snapshot: snapshot,
+                quote: PreparedQuote(quote: quote, snapshot: snapshot),
+                publicKey: signer.compressedPublicKey,
+                sequence: 1
+            )
+            let authInfo = try Cosmos_Tx_V1beta1_AuthInfo(serializedBytes: payload.authInfoBytes)
+            XCTAssertEqual(authInfo.fee.amount.first?.amount, String(validFee))
+        }
+
+        // Just below lower bound (1_499) and just above upper bound (500_001) fail closed
+        for invalidFee: BigUInt in [SendRouteDecoders.cosmosMinFeeUatom - 1, SendRouteDecoders.cosmosMaxFeeUatom + 1] {
+            let snapshot = try makeCosmosSnapshot(
+                sender: sender.raw,
+                recipient: recipient.raw,
+                amount: 100,
+                nativeFee: invalidFee,
+                publicKey: signer.compressedPublicKey
+            )
+            let quote = try makeCosmosQuote(
+                sender: sender,
+                recipient: recipient,
+                amount: 100,
+                nativeFee: invalidFee,
+                snapshot: snapshot
+            )
+            XCTAssertThrowsError(try DirectSignCodec.makeSignPayload(
+                snapshot: snapshot,
+                quote: PreparedQuote(quote: quote, snapshot: snapshot),
+                publicKey: signer.compressedPublicKey,
+                sequence: 1
+            )) { error in
+                XCTAssertEqual(error as? SendError, .operationUnavailable)
+            }
+        }
+    }
+
+    func testCosmosAccountClientStrictTypeAllowlistAndCanonicalUInt64() async throws {
+        func fetch(_ body: String) async throws -> SendAccountInfo {
+            let transport = ScriptedCosmosHistoryTransport { _ in (200, body) }
+            let client = CosmosAccountClient(baseURL: URL(string: "https://cosmos-rest.example")!, transport: transport)
+            return try await client.fetchAccount(address: expectedAddress)
+        }
+
+        // Allowed: BaseAccount, BaseVestingAccount, and the 4 concrete vesting types
+        let base = try await fetch(#"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(expectedAddress)","account_number":"0","sequence":"0"}}"#)
+        XCTAssertEqual(base, SendAccountInfo(accountNumber: 0, sequence: 0))
+
+        let baseVesting = try await fetch(#"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"12","sequence":"34"}}}"#)
+        XCTAssertEqual(baseVesting, SendAccountInfo(accountNumber: 12, sequence: 34))
+
+        for type in [
+            "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
+            "/cosmos.vesting.v1beta1.DelayedVestingAccount",
+            "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
+            "/cosmos.vesting.v1beta1.PermanentLockedAccount",
+        ] {
+            let info = try await fetch(#"{"account":{"@type":"\#(type)","base_vesting_account":{"base_account":{"address":"\#(expectedAddress)","account_number":"99","sequence":"5"}}}}"#)
+            XCTAssertEqual(info, SendAccountInfo(accountNumber: 99, sequence: 5), type)
+        }
+
+        // Rejected: ModuleAccount, InterchainAccount, EthAccount, missing/empty/whitespace @type, wrong nesting, non-canonical numbers
+        let rejected = [
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.ModuleAccount","base_account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}}"#,
+            #"{"account":{"@type":"/ibc.applications.interchain_accounts.v1.InterchainAccount","base_account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}}"#,
+            #"{"account":{"@type":"/ethermint.types.v1.EthAccount","base_account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}}"#,
+            #"{"account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}"#,
+            #"{"account":{"@type":"","address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}"#,
+            #"{"account":{"@type":" ","address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_vesting_account":{"base_account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.DelayedVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"1","sequence":"1"}}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(expectedAddress)","account_number":"+1","sequence":"1"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(expectedAddress)","account_number":"0001","sequence":"1"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(expectedAddress)","account_number":"1","sequence":"-1"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(expectedAddress)","account_number":"1","sequence":" 1"}}"#,
+        ]
+        for body in rejected {
+            do {
+                _ = try await fetch(body)
+                XCTFail("Expected accountUnavailable for \(body)")
+            } catch let error as SendError {
+                XCTAssertEqual(error, .accountUnavailable, body)
+            }
+        }
+    }
+
+    func testLiveThorNodeClientRequiresCosmosAddressAndExactVestingSchema() async throws {
+        let address = try Address(expectedAddress, network: .cosmosMainnet)
+        let family = try EndpointFamilyDescriptor(
+            id: "PublicNode",
+            cosmosRestURL: URL(string: "https://cosmos-rest.publicnode.com")!,
+            cometBftURL: URL(string: "https://cosmos-rpc.publicnode.com")!
+        )
+        let lease = EndpointLease(
+            family: family,
+            verifiedChainId: "cosmoshub-4",
+            cosmosReadHeight: 24_000_500,
+            cometReferenceHeight: 24_000_500,
+            poolGeneration: 1
+        )
+
+        func query(_ body: String) async throws -> AccountTransport? {
+            let transport = ScriptedCosmosHistoryTransport(heightHeader: "24000500") { _ in (200, body) }
+            return try await LiveThorNodeClient(transport: transport).account(address: address, using: lease)
+        }
+
+        // BaseVestingAccount accepts direct base_account with matching address
+        let baseVesting = try await query(#"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}"#)
+        XCTAssertEqual(baseVesting, AccountTransport(accountNumber: 11, sequence: 2))
+
+        // BaseAccount with missing or mismatched address must fail with .invalidAccount
+        for badAddrBody in [
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","account_number":"11","sequence":"2"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(recipientAddress)","account_number":"11","sequence":"2"}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_account":{"account_number":"11","sequence":"2"}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_account":{"address":"\#(recipientAddress)","account_number":"11","sequence":"2"}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.ContinuousVestingAccount","base_vesting_account":{"base_account":{"account_number":"11","sequence":"2"}}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.ContinuousVestingAccount","base_vesting_account":{"base_account":{"address":"\#(recipientAddress)","account_number":"11","sequence":"2"}}}}"#,
+        ] {
+            do {
+                _ = try await query(badAddrBody)
+                XCTFail("Expected invalidAccount for \(badAddrBody)")
+            } catch let error as ThorNodeReadError {
+                XCTAssertEqual(error, .invalidAccount, badAddrBody)
+            }
+        }
+
+        // Wrong vesting schema (BaseVestingAccount with base_vesting_account, or derived vesting with direct base_account) must fail
+        for wrongSchemaBody in [
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_vesting_account":{"base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.ContinuousVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.DelayedVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.PeriodicVestingAccount","base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.PermanentLockedAccount","base_account":{"address":"\#(expectedAddress)","account_number":"11","sequence":"2"}}}"#,
+        ] {
+            do {
+                _ = try await query(wrongSchemaBody)
+                XCTFail("Expected malformedResponse for \(wrongSchemaBody)")
+            } catch let error as ThorNodeReadError {
+                XCTAssertEqual(error, .malformedResponse(operation: .account), wrongSchemaBody)
+            }
+        }
+    }
+
+    func testCosmosRestHistoryProviderHardening429FailoverQueryInjectionEpochZeroAndEmptyTxFallback() async throws {
+        let txHash = String(repeating: "A", count: 64)
+        let txID = try XCTUnwrap(TransactionID(hash: txHash))
+
+        // 1. HTTP 429 fails over to secondary in BOTH direction search and hash lookup
+        let rateLimitedTransport = ScriptedCosmosHistoryTransport { request in
+            if request.url?.host == "primary.cosmos.example" {
+                return (429, #"{"error":"rate limited"}"#)
+            }
+            if request.url?.path.hasSuffix("/\(txHash)") == true {
+                return (200, """
+                {
+                  "tx": {
+                    "body": {
+                      "messages": [{
+                        "@type": "/cosmos.bank.v1beta1.MsgSend",
+                        "from_address": "\(self.expectedAddress)",
+                        "to_address": "\(self.recipientAddress)",
+                        "amount": [{"denom": "uatom", "amount": "900"}]
+                      }],
+                      "memo": "from-fallback-tx"
+                    },
+                    "auth_info": {"fee": {"amount": [{"denom": "uatom", "amount": "4200"}]}}
+                  },
+                  "tx_response": {
+                    "height": "24000200",
+                    "txhash": "\(txHash)",
+                    "code": 0,
+                    "timestamp": "2026-12-11T06:02:00Z",
+                    "tx": {}
+                  }
+                }
+                """)
+            }
+            return (200, """
+            {
+              "txs": [{
+                "body": {
+                  "messages": [{
+                    "@type": "/cosmos.bank.v1beta1.MsgSend",
+                    "from_address": "\(self.expectedAddress)",
+                    "to_address": "\(self.recipientAddress)",
+                    "amount": [{"denom": "uatom", "amount": "900"}]
+                  }],
+                  "memo": "from-parallel-txs"
+                },
+                "auth_info": {"fee": {"amount": [{"denom": "uatom", "amount": "4200"}]}}
+              }],
+              "tx_responses": [{
+                "height": "24000200",
+                "txhash": "\(txHash)",
+                "code": 0,
+                "timestamp": "2026-12-11T06:02:00Z",
+                "tx": {}
+              }],
+              "total": "1"
+            }
+            """)
+        }
+        let failoverProvider = CosmosRestHistoryProvider(
+            baseURLs: [
+                URL(string: "https://primary.cosmos.example")!,
+                URL(string: "https://secondary.cosmos.example")!,
+            ],
+            requestTimeout: 10,
+            clientId: nil,
+            transport: rateLimitedTransport
+        )
+
+        // Direction query: 429 on primary -> secondary succeeds AND empty tx: {} falls back to parallel txs[0]
+        let dirPage = try await failoverProvider.fetchActions(address: expectedAddress, limit: 10, nextPageToken: nil, transactionID: nil)
+        XCTAssertEqual(dirPage.actions.count, 1)
+        let dirTx = try XCTUnwrap(TransactionSyncer.transaction(dirPage.actions[0]))
+        XCTAssertEqual(dirTx.memo, "from-parallel-txs")
+        XCTAssertEqual(dirTx.fee, 4_200)
+
+        // Hash lookup: 429 on primary -> secondary succeeds AND empty tx: {} falls back to envelope.tx
+        let hashPage = try await failoverProvider.fetchActions(address: expectedAddress, limit: 10, nextPageToken: nil, transactionID: txID)
+        XCTAssertEqual(hashPage.actions.count, 1)
+        let hashTx = try XCTUnwrap(TransactionSyncer.transaction(hashPage.actions[0]))
+        XCTAssertEqual(hashTx.memo, "from-fallback-tx")
+        XCTAssertEqual(hashTx.fee, 4_200)
+
+        // 2. Tendermint query injection / non-canonical addresses rejected without touching transport
+        let noCallTransport = ScriptedCosmosHistoryTransport { _ in
+            XCTFail("Transport should not be invoked for invalid address")
+            return (500, "{}")
+        }
+        let strictProvider = CosmosRestHistoryProvider(
+            baseURLs: [URL(string: "https://cosmos-rest.example")!],
+            requestTimeout: 10,
+            clientId: nil,
+            transport: noCallTransport
+        )
+        for badAddress in [
+            "\(expectedAddress)' OR tx.height>0 AND '1'='1",
+            expectedAddress.uppercased(),
+            " \(expectedAddress) ",
+            "cosmos1invalidchecksum00000000000000000000",
+            "",
+        ] {
+            do {
+                _ = try await strictProvider.fetchActions(address: badAddress, limit: 10, nextPageToken: nil, transactionID: nil)
+                XCTFail("Expected invalidResponse for bad address: \(badAddress)")
+            } catch let error as MidgardProviderError {
+                XCTAssertEqual(error, .invalidResponse, badAddress)
+            }
+        }
+        let noCalls = await noCallTransport.requests
+        XCTAssertTrue(noCalls.isEmpty)
+
+        // 3. Epoch zero and negative timestamps rejected
+        for invalidTs in [
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.500Z",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T01:00:00+01:00",
+        ] {
+            XCTAssertThrowsError(try CosmosRestHistoryProvider.parseTimestampNanoseconds(invalidTs), invalidTs) { error in
+                XCTAssertEqual(error as? MidgardProviderError, .invalidResponse)
+            }
+        }
+        XCTAssertEqual(try CosmosRestHistoryProvider.parseTimestampNanoseconds("1970-01-01T00:00:01Z"), 1_000_000_000)
     }
 
     // MARK: - Helpers

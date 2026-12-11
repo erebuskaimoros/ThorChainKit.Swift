@@ -2,8 +2,7 @@ import Foundation
 
 struct LiveThorNodeClient: INodeApiProvider {
     private static let heightHeader = "Grpc-Metadata-X-Cosmos-Block-Height"
-    private static let cosmosVestingAccountTypes: Set<String> = [
-        "/cosmos.vesting.v1beta1.BaseVestingAccount",
+    private static let cosmosDerivedVestingAccountTypes: Set<String> = [
         "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
         "/cosmos.vesting.v1beta1.DelayedVestingAccount",
         "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
@@ -66,20 +65,30 @@ struct LiveThorNodeClient: INodeApiProvider {
             guard let number = account.accountNumber, let seq = account.sequence else {
                 throw ThorNodeReadError.malformedResponse(operation: .account)
             }
-            if address.network.isStandardCosmos,
-               let returnedAddress = account.address,
-               returnedAddress != address.raw
-            {
+            if address.network.isStandardCosmos, account.address != address.raw {
                 throw ThorNodeReadError.invalidAccount
             }
             accountNumberString = number
             sequenceString = seq
         } else if address.network.isStandardCosmos,
-                  let type = account.type,
-                  Self.cosmosVestingAccountTypes.contains(type),
-                  let nested = account.baseVestingAccount?.baseAccount ?? account.baseAccount
+                  account.type == "/cosmos.vesting.v1beta1.BaseVestingAccount"
         {
-            if let returnedAddress = nested.address, returnedAddress != address.raw {
+            guard let nested = account.baseAccount else {
+                throw ThorNodeReadError.malformedResponse(operation: .account)
+            }
+            guard nested.address == address.raw else {
+                throw ThorNodeReadError.invalidAccount
+            }
+            accountNumberString = nested.accountNumber
+            sequenceString = nested.sequence
+        } else if address.network.isStandardCosmos,
+                  let type = account.type,
+                  Self.cosmosDerivedVestingAccountTypes.contains(type)
+        {
+            guard let nested = account.baseVestingAccount?.baseAccount else {
+                throw ThorNodeReadError.malformedResponse(operation: .account)
+            }
+            guard nested.address == address.raw else {
                 throw ThorNodeReadError.invalidAccount
             }
             accountNumberString = nested.accountNumber

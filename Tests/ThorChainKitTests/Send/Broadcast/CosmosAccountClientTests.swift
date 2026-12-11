@@ -15,14 +15,46 @@ final class CosmosAccountClientTests: XCTestCase {
 
     func testFetchAccountUnwrapsVestingAndDirectlyNestedBaseAccounts() async throws {
         // Cosmos vesting accounts embed BaseVestingAccount which embeds BaseAccount.
-        let vesting = makeClient(body: #"{"account":{"@type":"/cosmos.vesting.v1beta1.ContinuousVestingAccount","base_vesting_account":{"base_account":{"address":"\#(address)","account_number":"42","sequence":"7"},"end_time":"0"}}}"#)
-        let vestingAccount = try await vesting.fetchAccount(address: address)
-        XCTAssertEqual(vestingAccount, SendAccountInfo(accountNumber: 42, sequence: 7))
+        for vestingType in [
+            "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
+            "/cosmos.vesting.v1beta1.DelayedVestingAccount",
+            "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
+            "/cosmos.vesting.v1beta1.PermanentLockedAccount",
+        ] {
+            let vesting = makeClient(body: #"{"account":{"@type":"\#(vestingType)","base_vesting_account":{"base_account":{"address":"\#(address)","account_number":"42","sequence":"7"},"end_time":"0"}}}"#)
+            let vestingAccount = try await vesting.fetchAccount(address: address)
+            XCTAssertEqual(vestingAccount, SendAccountInfo(accountNumber: 42, sequence: 7), vestingType)
+        }
 
-        // Eth-style accounts nest base_account directly.
-        let direct = makeClient(body: #"{"account":{"@type":"/ethermint.types.v1.EthAccount","base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}"#)
+        // BaseVestingAccount nests base_account directly.
+        let direct = makeClient(body: #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}"#)
         let directAccount = try await direct.fetchAccount(address: address)
         XCTAssertEqual(directAccount, SendAccountInfo(accountNumber: 42, sequence: 7))
+    }
+
+    func testFetchAccountRejectsUnknownTypesWrongNestingAndNonCanonicalNumbers() async {
+        let rejectedBodies = [
+            #"{"account":{"@type":"/ethermint.types.v1.EthAccount","base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}"#,
+            #"{"account":{"@type":"/ibc.applications.interchain_accounts.v1.InterchainAccount","base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}"#,
+            #"{"account":{"address":"\#(address)","account_number":"42","sequence":"7"}}"#,
+            #"{"account":{"@type":"","address":"\#(address)","account_number":"42","sequence":"7"}}"#,
+            #"{"account":{"@type":"   ","address":"\#(address)","account_number":"42","sequence":"7"}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.BaseVestingAccount","base_vesting_account":{"base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}}"#,
+            #"{"account":{"@type":"/cosmos.vesting.v1beta1.ContinuousVestingAccount","base_account":{"address":"\#(address)","account_number":"42","sequence":"7"}}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(address)","account_number":"+1","sequence":"7"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(address)","account_number":"0001","sequence":"7"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(address)","account_number":"42","sequence":"-1"}}"#,
+            #"{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"\#(address)","account_number":" 42","sequence":"7"}}"#,
+        ]
+        for body in rejectedBodies {
+            let client = makeClient(body: body)
+            do {
+                _ = try await client.fetchAccount(address: address)
+                XCTFail("expected rejection for: \(body)")
+            } catch {
+                XCTAssertEqual(error as? SendError, .accountUnavailable, body)
+            }
+        }
     }
 
     func testFetchAccountRejectsAModuleAccount() async {
