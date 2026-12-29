@@ -84,9 +84,10 @@ public struct SendQuote: Sendable, CustomDebugStringConvertible, CustomReflectab
         let amountValue = BigUInt(amountMagnitude)
         let feeValue = BigUInt(nativeFeeMagnitude)
         let totalDebitValue = BigUInt(totalDebitMagnitude)
-        return Self.isCanonicalMagnitude(amountMagnitude, value: amountValue, allowingZero: false)
+        let isDeposit = recipient == nil
+        return Self.isCanonicalMagnitude(amountMagnitude, value: amountValue, allowingZero: isDeposit)
             && Self.isCanonicalMagnitude(nativeFeeMagnitude, value: feeValue, allowingZero: true)
-            && Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebitValue, allowingZero: false)
+            && Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebitValue, allowingZero: isDeposit)
             && amountValue + feeValue == totalDebitValue
             && !sender.isEmpty
             && !snapshot.providerFamilyID.isEmpty

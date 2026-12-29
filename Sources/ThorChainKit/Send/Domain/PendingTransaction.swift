@@ -28,7 +28,7 @@ struct PendingTransaction: Sendable, CustomDebugStringConvertible, CustomReflect
         createdAt: Date
     ) {
         precondition(
-            Self.isCanonicalMagnitude(amountMagnitude, allowingZero: false)
+            Self.isCanonicalMagnitude(amountMagnitude, allowingZero: recipient == nil)
                 && Self.isCanonicalMagnitude(nativeFeeMagnitude, allowingZero: true)
         )
         self.transactionId = transactionId

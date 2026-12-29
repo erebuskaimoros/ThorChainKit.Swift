@@ -93,11 +93,13 @@ enum DirectSignCodec {
     }
 
     /// A deposit has no recipient: it addresses the chain itself, and its instruction
-    /// lives in the message memo rather than the transaction body.
+    /// lives in the message memo rather than the transaction body. Zero-amount deposits
+    /// are valid on THORChain (e.g. UNBOND, LEAVE, MAINT) and still carry one native coin
+    /// with amount "0" per THORNode MsgDeposit.ValidateBasic.
     static func makeDepositSignPayload(context: DepositContext, asset: Asset, amount: BigUInt, memo: String, publicKey: Data) throws -> SignPayload {
         guard context.chainID != Network.cosmosMainnet.expectedChainId,
               !context.sender.lowercased().hasPrefix("cosmos1"),
-              amount > 0, !memo.isEmpty,
+              !memo.isEmpty,
               publicKey.count == 33, publicKey.first == 2 || publicKey.first == 3
         else { throw SendError.operationUnavailable }
 

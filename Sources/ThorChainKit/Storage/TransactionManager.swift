@@ -92,7 +92,7 @@ final class TransactionManager: @unchecked Sendable {
 
     static func localTransaction(_ record: SendJournalRecord, chain: Network.Chain) -> Transaction? {
         let amount = BigUInt(record.amount)
-        guard record.state != .rejected, amount > 0 else { return nil }
+        guard record.state != .rejected, (record.recipient.isEmpty || amount > 0) else { return nil }
         let nanoseconds = Int64(record.createdAt.timeIntervalSince1970 * 1_000_000_000)
         // Midgard notation, because the record that replaces this one will use it. A bare
         // bank denom like "tcy" would never match its own confirmation. Never fall back to

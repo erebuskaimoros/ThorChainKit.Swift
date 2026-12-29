@@ -317,7 +317,8 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         } else {
             classification = .user
         }
-        let amount = try policy.resolve(amount: request.amount)
+        let allowZeroAmount = request.recipient == nil && !network.isStandardCosmos
+        let amount = try policy.resolve(amount: request.amount, allowZero: allowZeroAmount)
         try policy.validate(memo: request.memo)
         return try SendSnapshotResult(snapshot: SendSnapshot(familyID: lease.family.id, chainID: lease.verifiedChainId, height: height, sender: request.sender.raw, recipient: request.recipient?.raw ?? "", accountNumber: accountValue.accountNumber, sequence: accountValue.sequence, amount: amount, nativeFee: nativeFee, denom: request.denom, mimir: mimirSnapshot, memoMaximumBytes: memoMaximum, recipientClassification: classification, policyRevision: forbidden.revision, accountPublicKey: accountValue.publicKeyTypeURL, accountPublicKeyData: accountValue.publicKeyData, restEndpoint: lease.family.cosmosRestURL.absoluteString, rpcEndpoint: lease.family.cometBftURL.absoluteString, manifestRevision: SendRoutes.manifestRevision(chain: chain)), attempt: routeAttempt)
     }

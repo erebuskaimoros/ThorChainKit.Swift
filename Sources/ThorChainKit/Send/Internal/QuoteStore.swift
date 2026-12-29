@@ -43,9 +43,10 @@ final class QuoteStore: Sendable {
             let amount = BigUInt(amountMagnitude)
             let fee = BigUInt(nativeFeeMagnitude)
             let totalDebit = BigUInt(totalDebitMagnitude)
-            guard Self.isCanonicalMagnitude(amountMagnitude, value: amount, allowingZero: false),
+            let isDeposit = recipient == nil
+            guard Self.isCanonicalMagnitude(amountMagnitude, value: amount, allowingZero: isDeposit),
                   Self.isCanonicalMagnitude(nativeFeeMagnitude, value: fee, allowingZero: true),
-                  Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebit, allowingZero: false),
+                  Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebit, allowingZero: isDeposit),
                   amount + fee == totalDebit,
                   !providerFamilyID.isEmpty
             else { throw SendError.operationUnavailable }

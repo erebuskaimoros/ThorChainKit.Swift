@@ -58,8 +58,9 @@ struct SendSnapshot: Equatable, Hashable, Sendable {
         restEndpoint: String = "", rpcEndpoint: String = "", manifestRevision: String = "s2-03-manifest-v1"
     ) throws {
         let total = amount + nativeFee
+        let isDeposit = recipient.isEmpty
         guard height > 0, !familyID.isEmpty, !chainID.isEmpty, !sender.isEmpty,
-              amount > 0, total > 0, memoMaximumBytes > 0,
+              (isDeposit || amount > 0), (isDeposit || total > 0), memoMaximumBytes > 0,
               (accountPublicKey == nil) == (accountPublicKeyData == nil),
               accountPublicKeyData.map({ $0.count == 33 && ($0.first == 2 || $0.first == 3) && accountPublicKey == "/cosmos.crypto.secp256k1.PubKey" }) ?? true else { throw SendError.operationUnavailable }
         self.familyID = familyID; self.chainID = chainID; self.restEndpoint = restEndpoint; self.rpcEndpoint = rpcEndpoint; self.manifestRevision = manifestRevision; self.height = height

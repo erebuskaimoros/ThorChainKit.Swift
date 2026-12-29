@@ -157,6 +157,51 @@ final class DirectSignCodecTests: XCTestCase {
         ))
     }
 
+    func testDepositAllowsZeroAmountForUnbondLeaveAndMaintenanceMemos() throws {
+        let snapshot = try makeSnapshot()
+        for memo in [
+            "UNBOND:\(recipient):100000000",
+            "LEAVE:\(recipient)",
+            "MAINT:\(recipient)",
+        ] {
+            let payload = try DirectSignCodec.makeDepositSignPayload(
+                context: snapshot.depositContext(sequence: snapshot.sequence),
+                asset: .rune,
+                amount: 0,
+                memo: memo,
+                publicKey: publicKey
+            )
+            let body = try Cosmos_Tx_V1beta1_TxBody(serializedBytes: payload.bodyBytes)
+            XCTAssertEqual(body.memo, "")
+            XCTAssertEqual(body.messages.count, 1)
+            XCTAssertEqual(body.messages[0].typeURL, "/types.MsgDeposit")
+
+            let message = try Types_MsgDeposit(serializedBytes: body.messages[0].value)
+            XCTAssertEqual(message.memo, memo)
+            XCTAssertEqual(message.coins.count, 1)
+            XCTAssertEqual(message.coins[0].asset.chain, "THOR")
+            XCTAssertEqual(message.coins[0].asset.ticker, "RUNE")
+            XCTAssertEqual(message.coins[0].amount, "0")
+            XCTAssertEqual(message.signer.count, 20)
+        }
+    }
+
+    func testDepositStillRejectsZeroAmountOnCosmosHub() throws {
+        let cosmosContext = DepositContext(
+            sender: "cosmos1w508d6qejxtdg4y5r3zarvary0c5xw7k6l9a32",
+            chainID: Network.cosmosMainnet.expectedChainId,
+            accountNumber: 1,
+            sequence: 1
+        )
+        XCTAssertThrowsError(try DirectSignCodec.makeDepositSignPayload(
+            context: cosmosContext,
+            asset: .rune,
+            amount: 0,
+            memo: "LEAVE:thor1...",
+            publicKey: publicKey
+        ))
+    }
+
     func testSignedTransactionCarriesTheSnapshotDenomNotRune() throws {
         // The whole point of the denom work: a TCY send must put "tcy" in the coin.
         // Hardcoding "rune" here would move the wrong asset in the amount computed

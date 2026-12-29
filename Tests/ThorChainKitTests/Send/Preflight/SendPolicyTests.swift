@@ -14,6 +14,7 @@ final class SendPolicyTests: XCTestCase {
         XCTAssertThrowsError(try policy.resolve(amount: .exact(0))) {
             XCTAssertEqual($0 as? SendError, .invalidAmount)
         }
+        XCTAssertEqual(try policy.resolve(amount: .exact(0), allowZero: true), 0)
     }
 
     func testMemoUsesUTF8BytesAndCanonicalPositiveLimit() throws {

@@ -60,6 +60,92 @@ final class SendCoordinatorTests: XCTestCase {
         XCTAssertEqual(body.messages[0].typeURL, "/types.MsgDeposit")
     }
 
+    func testZeroAmountDepositQuoteRoundTripsThroughSnapshotQuoteStorePendingAndLocalTransaction() async throws {
+        let sender = try sendOtherAddress()
+        let publicKey = Data(hex: "02a9ac9f7a97da41559e1684011b6a9b0b9c0445297d5f51dea0897fd4a39c31c7")
+        let memo = "UNBOND:thor1tgxm5jw6hrlvslrd6lqpk4jwuu4g29dxytrean:500000000"
+        let snapshot = try SendSnapshot(
+            familyID: "Rorcual", chainID: "thorchain-1", height: 12,
+            sender: sender.raw, recipient: "", accountNumber: 1, sequence: 2,
+            amount: 0, nativeFee: 2_000_000,
+            mimir: MimirSnapshot(haltChainGlobal: -1, nodePauseChainGlobal: -1, haltNativeChain: -1, solvencyHaltNativeChain: -1),
+            memoMaximumBytes: 256,
+            accountPublicKey: "/cosmos.crypto.secp256k1.PubKey", accountPublicKeyData: publicKey
+        )
+        let runtime = SendRuntime(address: sender, persistenceNamespace: "coordinator-zero-deposit")
+        await runtime.activate(generation: 1)
+        let quote = try await runtime.issuePreflightQuote(
+            request: SendQuoteRequest(sender: sender, recipient: nil, amount: .exact(0), memo: memo),
+            snapshot: snapshot
+        )
+
+        XCTAssertNil(quote.recipient)
+        XCTAssertEqual(quote.amount, 0)
+        XCTAssertEqual(quote.nativeFee, 2_000_000)
+        XCTAssertEqual(quote.totalDebit, 2_000_000)
+        XCTAssertTrue(quote.hasConsistentAuthorityProjection)
+
+        let payload = try DirectSignCodec.makeDepositSignPayload(
+            context: snapshot.depositContext(sequence: snapshot.sequence),
+            asset: .rune,
+            amount: quote.amount,
+            memo: memo,
+            publicKey: publicKey
+        )
+        let signed = try DirectSignCodec.makeTxRaw(payload: payload, compactSignature: Data(repeating: 1, count: 64))
+
+        let pending = PendingTransaction(
+            transactionId: signed.transactionID,
+            recipient: nil,
+            amountMagnitude: SendMagnitude(0).data,
+            nativeFeeMagnitude: SendMagnitude(2_000_000).data,
+            memo: memo,
+            state: .checkTxAccepted,
+            retryAvailability: .notApplicable,
+            createdAt: Date()
+        )
+        XCTAssertEqual(pending.amount, 0)
+
+        let journalRecord = SendJournalRecord(
+            persistenceNamespace: "coordinator-zero-deposit",
+            transactionID: signed.transactionID,
+            signedTxRaw: signed.txRaw,
+            sender: sender.raw,
+            recipient: "",
+            amount: SendMagnitude(0).data,
+            denom: .rune,
+            quotedNativeFee: SendMagnitude(2_000_000).data,
+            memo: memo,
+            accountNumber: 1,
+            sequence: 2,
+            providerFamilyID: "Rorcual",
+            quoteHeight: 12,
+            state: .checkTxAccepted,
+            broadcastGeneration: 1,
+            retryBlockedReason: nil,
+            checkTxCode: 0,
+            codespace: "",
+            sanitizedLog: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let localTx = TransactionManager.localTransaction(journalRecord, chain: .thor)
+        XCTAssertNotNil(localTx)
+        XCTAssertEqual(localTx?.incoming.first?.amount, 0)
+        XCTAssertEqual(localTx?.outgoing.isEmpty, true)
+        XCTAssertEqual(localTx?.memo, memo)
+
+        // Bank sends with a recipient must STILL reject zero amount.
+        XCTAssertThrowsError(try SendSnapshot(
+            familyID: "Rorcual", chainID: "thorchain-1", height: 12,
+            sender: sender.raw, recipient: try sendTestAddress().raw, accountNumber: 1, sequence: 2,
+            amount: 0, nativeFee: 2_000_000,
+            mimir: MimirSnapshot(haltChainGlobal: -1, nodePauseChainGlobal: -1, haltNativeChain: -1, solvencyHaltNativeChain: -1),
+            memoMaximumBytes: 256,
+            accountPublicKey: "/cosmos.crypto.secp256k1.PubKey", accountPublicKeyData: publicKey
+        ))
+    }
+
     func testDenomReachesTheSigningPayloadFromTheSnapshot() async throws {
         // The coordinator builds the payload from the snapshot; if it ever stopped
         // carrying the denom, a token send would be signed as RUNE. No test drives
